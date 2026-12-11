@@ -1,0 +1,171 @@
+// The physical world, described in MuJoCo's MJCF format: a 6-axis arm with a
+// parallel-jaw gripper on a pedestal, a source table with loose boxes and a
+// destination table. Units are SI (metres, kilograms, seconds, newtons).
+
+export const TABLE_TOP = 0.4; // height of both table surfaces
+
+// Arm joints, base to tool. `limit` is the motor's torque limit in N·m and
+// `vmax` is only the scale used for drawing speed (rad/s).
+export const ARM_JOINTS = [
+  { name: 'j1', label: 'J1', title: 'Base yaw', limit: 150, vmax: 2.0 },
+  { name: 'j2', label: 'J2', title: 'Shoulder', limit: 150, vmax: 2.0 },
+  { name: 'j3', label: 'J3', title: 'Elbow', limit: 150, vmax: 2.0 },
+  { name: 'j4', label: 'J4', title: 'Forearm roll', limit: 28, vmax: 3.0 },
+  { name: 'j5', label: 'J5', title: 'Wrist pitch', limit: 28, vmax: 3.0 },
+  { name: 'j6', label: 'J6', title: 'Tool roll', limit: 28, vmax: 3.0 },
+];
+
+// Gripper fingers slide rather than turn, so force is in N and speed in m/s.
+export const FINGER_JOINTS = [
+  { name: 'f1', label: 'G1', title: 'Finger left', limit: 40, vmax: 0.15 },
+  { name: 'f2', label: 'G2', title: 'Finger right', limit: 40, vmax: 0.15 },
+];
+
+export const FINGER_MAX = 0.06; // how far each finger opens from the centre line
+
+// Boxes: half-sizes in metres, mass in kg. Listed largest first so that the
+// big ones end up at the bottom of the stack.
+export const BOXES = [
+  { name: 'box1', half: [0.060, 0.040, 0.035], mass: 1.5, color: '#c8553d' },
+  { name: 'box2', half: [0.055, 0.040, 0.030], mass: 1.0, color: '#d9a441' },
+  { name: 'box3', half: [0.050, 0.035, 0.035], mass: 0.8, color: '#5b8e7d' },
+  { name: 'box4', half: [0.040, 0.030, 0.030], mass: 0.5, color: '#4f6d9a' },
+  { name: 'box5', half: [0.035, 0.030, 0.030], mass: 0.3, color: '#8d6a9f' },
+  { name: 'box6', half: [0.030, 0.025, 0.025], mass: 0.15, color: '#b7b7a4' },
+];
+
+// Where boxes start (a 2 x 3 grid on the source table, jittered at reset) and
+// where they are put down (a row of three, stacked two high).
+export const SPAWN_CELLS = [
+  [0.42, -0.2], [0.42, 0.0], [0.42, 0.2],
+  [0.62, -0.2], [0.62, 0.0], [0.62, 0.2],
+];
+export const PLACE_SLOTS = [
+  [-0.17, 0.56], [0.0, 0.56], [0.17, 0.56],
+];
+export const PLACE_GRIP_YAW = Math.PI / 2; // fingers close along world y there
+
+function rgba(hex, a = 1) {
+  const n = parseInt(hex.slice(1), 16);
+  const c = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => (v / 255).toFixed(3));
+  return `${c.join(' ')} ${a}`;
+}
+
+export function buildModelXml() {
+  const armJoint = (j, axis, range) =>
+    `<joint name="${j.name}" class="arm" axis="${axis}" range="${range}" actuatorfrcrange="${-j.limit} ${j.limit}"/>`;
+  const [j1, j2, j3, j4, j5, j6] = ARM_JOINTS;
+  const [f1, f2] = FINGER_JOINTS;
+
+  const boxes = BOXES.map((b, i) => {
+    const [cx, cy] = SPAWN_CELLS[i];
+    return `
+    <body name="${b.name}" pos="${cx} ${cy} ${TABLE_TOP + b.half[2] + 0.01}">
+      <freejoint name="${b.name}_free"/>
+      <geom name="${b.name}_geom" class="box" type="box" size="${b.half.join(' ')}" mass="${b.mass}" rgba="${rgba(b.color)}"/>
+    </body>`;
+  }).join('');
+
+  // Position servo + velocity servo per arm joint: together they form a PD
+  // controller that tracks a moving target without lagging behind it.
+  const big = { kp: 3000, kv: 300 };
+  const small = { kp: 600, kv: 40 };
+  const servo = (j, g) => `
+    <position name="${j.name}_pos" joint="${j.name}" kp="${g.kp}"/>
+    <velocity name="${j.name}_vel" joint="${j.name}" kv="${g.kv}"/>`;
+
+  return `
+<mujoco model="pick_and_place">
+  <compiler angle="radian" autolimits="true"/>
+  <!-- implicitfast keeps the stiff joint servos stable; the elliptic friction
+       cone with a high impratio stops gripped boxes creeping out of the jaws. -->
+  <option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10"/>
+
+  <default>
+    <geom friction="0.8 0.005 0.0001"/>
+    <default class="arm">
+      <joint armature="0.1" damping="2" actuatorgravcomp="true"/>
+      <geom contype="0" conaffinity="1" rgba="0.82 0.84 0.87 1"/>
+    </default>
+    <default class="housing">
+      <geom contype="0" conaffinity="1" type="cylinder" rgba="0.25 0.28 0.33 1"/>
+    </default>
+    <default class="finger">
+      <joint type="slide" armature="0.02" damping="300" range="0 ${FINGER_MAX}"/>
+      <geom contype="0" conaffinity="1" type="box" friction="2.0 0.02 0.0001" condim="4"
+            solref="0.004 1" rgba="0.16 0.17 0.2 1"/>
+    </default>
+    <default class="box">
+      <geom condim="4" friction="0.9 0.01 0.0001"/>
+    </default>
+    <default class="scenery">
+      <geom rgba="0.55 0.5 0.44 1"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <geom name="floor" type="plane" size="3 3 0.1" rgba="0.2 0.22 0.25 1"/>
+    <geom name="pedestal" class="scenery" type="cylinder" size="0.11 ${TABLE_TOP / 2}" pos="0 0 ${TABLE_TOP / 2}" rgba="0.3 0.32 0.36 1"/>
+    <geom name="table_src" class="scenery" type="box" size="0.19 0.33 0.02" pos="0.52 0 ${TABLE_TOP - 0.02}"/>
+    <geom name="table_src_leg" class="scenery" type="box" size="0.15 0.29 ${(TABLE_TOP - 0.04) / 2}" pos="0.52 0 ${(TABLE_TOP - 0.04) / 2}" rgba="0.36 0.33 0.3 1"/>
+    <geom name="table_dst" class="scenery" type="box" size="0.3 0.14 0.02" pos="0 0.56 ${TABLE_TOP - 0.02}"/>
+    <geom name="table_dst_leg" class="scenery" type="box" size="0.26 0.1 ${(TABLE_TOP - 0.04) / 2}" pos="0 0.56 ${(TABLE_TOP - 0.04) / 2}" rgba="0.36 0.33 0.3 1"/>
+
+    <body name="base" pos="0 0 ${TABLE_TOP}">
+      <geom class="housing" size="0.09 0.04" pos="0 0 0.04"/>
+      <body name="link1" pos="0 0 0.08" gravcomp="1">
+        ${armJoint(j1, '0 0 1', '-3.0 3.0')}
+        <geom class="arm" type="cylinder" size="0.07 0.06" pos="0 0 0.06" mass="3.7"/>
+        <body name="link2" pos="0 0 0.12" gravcomp="1">
+          ${armJoint(j2, '0 1 0', '-1.9 1.9')}
+          <geom class="housing" size="0.068 0.085" euler="1.5708 0 0" mass="1.5"/>
+          <geom class="arm" type="capsule" size="0.05" fromto="0 0 0 0 0 0.42" mass="6.5"/>
+          <body name="link3" pos="0 0 0.42" gravcomp="1">
+            ${armJoint(j3, '0 1 0', '-2.7 2.7')}
+            <geom class="housing" size="0.056 0.075" euler="1.5708 0 0" mass="1.0"/>
+            <geom class="arm" type="capsule" size="0.042" fromto="0 0 0 0 0 0.2" mass="1.4"/>
+            <body name="link4" pos="0 0 0.2" gravcomp="1">
+              ${armJoint(j4, '0 0 1', '-3.0 3.0')}
+              <geom class="housing" size="0.046 0.02" mass="0.3"/>
+              <geom class="arm" type="capsule" size="0.038" fromto="0 0 0.02 0 0 0.19" mass="0.9"/>
+              <body name="link5" pos="0 0 0.19" gravcomp="1">
+                ${armJoint(j5, '0 1 0', '-2.2 2.2')}
+                <geom class="housing" size="0.042 0.055" euler="1.5708 0 0" mass="0.8"/>
+                <geom class="arm" type="cylinder" size="0.034 0.025" pos="0 0 0.04" mass="0.3"/>
+                <body name="link6" pos="0 0 0.07" gravcomp="1">
+                  ${armJoint(j6, '0 0 1', '-6.0 6.0')}
+                  <geom class="housing" size="0.04 0.012" pos="0 0 0.012" mass="0.25"/>
+                  <geom name="palm" class="arm" type="box" size="0.082 0.024 0.02" pos="0 0 0.044" mass="0.5" rgba="0.25 0.28 0.33 1"/>
+                  <site name="tcp" pos="0 0 0.109" size="0.004" rgba="0 0 0 0"/>
+                  <body name="finger1" pos="0 0 0.064" gravcomp="1">
+                    <joint name="${f1.name}" class="finger" axis="1 0 0" actuatorfrcrange="${-f1.limit} ${f1.limit}"/>
+                    <geom name="pad1" class="finger" size="0.008 0.014 0.035" pos="0.008 0 0.035" mass="0.08"/>
+                  </body>
+                  <body name="finger2" pos="0 0 0.064" gravcomp="1">
+                    <joint name="${f2.name}" class="finger" axis="-1 0 0" actuatorfrcrange="${-f2.limit} ${f2.limit}"/>
+                    <geom name="pad2" class="finger" size="0.008 0.014 0.035" pos="-0.008 0 0.035" mass="0.08"/>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+    ${boxes}
+  </worldbody>
+
+  <!-- Keeps the two fingers mirror images of each other, like a real
+       parallel gripper driven by one screw. -->
+  <equality>
+    <joint joint1="${f1.name}" joint2="${f2.name}" solref="0.005 1"/>
+  </equality>
+
+  <actuator>
+    ${servo(j1, big)}${servo(j2, big)}${servo(j3, big)}
+    ${servo(j4, small)}${servo(j5, small)}${servo(j6, small)}
+    <position name="${f1.name}_pos" joint="${f1.name}" kp="2500" ctrlrange="0 ${FINGER_MAX}"/>
+    <position name="${f2.name}_pos" joint="${f2.name}" kp="2500" ctrlrange="0 ${FINGER_MAX}"/>
+  </actuator>
+</mujoco>`;
+}

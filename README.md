@@ -28,3 +28,9 @@ Then open <http://localhost:8000>.
 - `words.js`: the word list, grouped into four difficulty tiers
 - `grid.js`: builds the letter grid and hides the words
 - `game.js`: scoring, timer, shop and saving
+
+## Also in this repository
+
+- [`robot-sim/`](robot-sim/): a browser physics simulation of a robot arm
+  picking up and stacking boxes, showing every joint's torque and speed.
+  With the web server above running, open <http://localhost:8000/robot-sim/>.

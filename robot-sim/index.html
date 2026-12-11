@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pick-and-place robot cell</title>
+  <meta name="claude:search" content="A physics simulation of a six-axis robot arm with a parallel gripper picking up cardboard boxes and stacking them, running on the MuJoCo engine in the browser. Every joint shows its motor torque and speed live, as arcs and arrows in the 3D view and as numbers with strip charts in a side panel. You can pause, step, change speed, make the boxes heavier and orbit the camera. Also called a robot arm simulator or pick and place demo.">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    { "imports": { "three": "./vendor/three/three.module.js" } }
+  </script>
+</head>
+<body>
+  <main class="app">
+    <section class="stage" aria-label="3D view of the robot cell">
+      <div class="viewport" id="viewport">
+        <header class="stage-head">
+          <h1>Pick-and-place cell</h1>
+          <p>Six-axis arm, parallel gripper, six cartons. Drag to orbit, scroll to zoom.</p>
+        </header>
+        <div class="loading" id="loading">Starting the physics engine…</div>
+      </div>
+
+      <div class="toolbar" role="group" aria-label="Simulation controls">
+        <div class="group">
+          <button type="button" id="btn-pause" class="primary">Pause</button>
+          <button type="button" id="btn-step" disabled>Step 20 ms</button>
+          <button type="button" id="btn-reset">Reset</button>
+        </div>
+        <fieldset class="group seg" id="speed">
+          <legend>Speed</legend>
+          <label><input type="radio" name="speed" id="speed-025" value="0.25"><span>¼×</span></label>
+          <label><input type="radio" name="speed" id="speed-05" value="0.5"><span>½×</span></label>
+          <label><input type="radio" name="speed" id="speed-1" value="1" checked><span>1×</span></label>
+          <label><input type="radio" name="speed" id="speed-2" value="2"><span>2×</span></label>
+        </fieldset>
+        <label class="group slider" for="mass">
+          <span>Box mass <output id="mass-out" for="mass">×1</output></span>
+          <input type="range" id="mass" min="1" max="5" step="0.5" value="1">
+        </label>
+        <div class="group toggles" role="group" aria-label="Show in 3D view">
+          <label><input type="checkbox" id="show-torque" checked><span><i class="sw torque"></i>Torque</span></label>
+          <label><input type="checkbox" id="show-speed" checked><span><i class="sw speed"></i>Speed</span></label>
+          <label><input type="checkbox" id="show-contact" checked><span><i class="sw contact"></i>Contact forces</span></label>
+          <label><input type="checkbox" id="show-labels" checked><span>Labels</span></label>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel" aria-label="Telemetry">
+      <div class="tiles">
+        <div class="tile wide"><span class="k">Robot is</span><span class="v" id="tile-phase">Starting</span></div>
+        <div class="tile"><span class="k">Payload</span><span class="v" id="tile-payload">None</span></div>
+        <div class="tile"><span class="k">Grip force</span><span class="v" id="tile-grip">0 N</span></div>
+        <div class="tile"><span class="k">Arm power</span><span class="v" id="tile-power">0 W</span></div>
+        <div class="tile"><span class="k">Sim clock</span><span class="v" id="tile-clock">0.0 s</span><span class="note" id="tile-rate"></span></div>
+      </div>
+
+      <div class="panel-head">
+        <h2>Joint telemetry</h2>
+        <span id="hover-note" class="hover-note">Live, last 8 s</span>
+      </div>
+      <div class="col-head">
+        <span>Joint</span>
+        <span><i class="sw torque"></i>Motor torque / force</span>
+        <span><i class="sw speed"></i>Speed</span>
+      </div>
+      <div id="rows"></div>
+      <p class="foot">
+        In the 3D view an arc around each joint grows with its reading: a full
+        sweep means the motor's torque limit (150 N·m for J1 to J3, 28 N·m for
+        J4 to J6) or the top of the speed scale. The arrowhead shows direction.
+        Green arrows are the contact forces on the boxes. Point at a chart to
+        read past values.
+      </p>
+    </aside>
+  </main>
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>
