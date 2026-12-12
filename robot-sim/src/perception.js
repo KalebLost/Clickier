@@ -4,14 +4,19 @@
 // nearest surface is. Here that is simulated by casting one ray per pixel into
 // the physics world. Everything after that works only from the depth image,
 // the way it would on a real robot: turn pixels into 3D points, keep the ones
-// that stand above the table, group them into objects, and fit a rectangle to
+// that stand above the belt, group them into objects, and fit a rectangle to
 // each object's top face to get its position, angle and size.
+//
+// A picture is not available the moment it is taken: the simulation holds
+// each one back for the camera's delay before the robot gets to see it (see
+// sim.js), so everything in a picture is stamped with when it was taken.
 
 import { CAMERA } from './model.js';
 
 const MIN_ABOVE_TABLE = 0.012; // anything lower than this counts as table
 const TOP_BAND = 0.008; // thickness of the slice taken as an object's top face
 const MIN_PIXELS = 10;
+const EDGE = 0.008; // an object this close to the end of the search area is probably cut off
 const NOISE_NEAR = 0.0008, NOISE_FAR = 0.0015; // depth noise in metres: near + far * range^2
 
 export class DepthCamera {
@@ -58,6 +63,13 @@ export class DepthCamera {
     const { cam_xpos: p, cam_xmat: m } = this.sim.data;
     this.pos = [p[3 * this.id], p[3 * this.id + 1], p[3 * this.id + 2]];
     this.rot.set(m.subarray(9 * this.id, 9 * this.id + 9));
+    return { pos: this.pos, rot: this.rot };
+  }
+
+  /** A copy of the last picture that stays valid after the next one is taken:
+   *  the camera pose and the depth of every pixel. */
+  snapshot() {
+    return { pos: [...this.pos], rot: Float64Array.from(this.rot), range: Float32Array.from(this.range) };
   }
 
   /** Take a depth image. Fills `range` and `points`. `random` supplies the
@@ -92,10 +104,11 @@ export class DepthCamera {
     return this;
   }
 
-  /** Where a world point lands in the image (pixels), or null if behind. */
-  project([x, y, z]) {
-    const R = this.rot;
-    const dx = x - this.pos[0], dy = y - this.pos[1], dz = z - this.pos[2];
+  /** Where a world point lands in the image (pixels), or null if behind.
+   *  `pose` is the camera pose the picture was taken from (default: the last). */
+  project([x, y, z], pose = this) {
+    const R = pose.rot;
+    const dx = x - pose.pos[0], dy = y - pose.pos[1], dz = z - pose.pos[2];
     const cx = R[0] * dx + R[3] * dy + R[6] * dz;
     const cy = R[1] * dx + R[4] * dy + R[7] * dz;
     const depth = -(R[2] * dx + R[5] * dy + R[8] * dz);
@@ -129,7 +142,7 @@ export class DepthCamera {
       if (label[seed] !== -1 || !isObject(seed)) continue;
       const id = found.length;
       const pixels = [];
-      let clipped = false;
+      let clipped = false; // cut off by the edge of the picture or of the search area
       label[seed] = id;
       stack.push(seed);
       while (stack.length) {
@@ -137,6 +150,7 @@ export class DepthCamera {
         pixels.push(i);
         const u = i % W, v = (i - u) / W;
         if (u === 0 || v === 0 || u === W - 1 || v === H - 1) clipped = true;
+        if (P[3 * i + 1] < roi[2] + EDGE || P[3 * i + 1] > roi[3] - EDGE) clipped = true;
         for (const j of [u > 0 ? i - 1 : -1, u < W - 1 ? i + 1 : -1, v > 0 ? i - W : -1, v < H - 1 ? i + W : -1]) {
           if (j >= 0 && label[j] === -1 && isObject(j) && near(i, j)) {
             label[j] = id;
@@ -208,6 +222,7 @@ export class DepthCamera {
       yaw, // direction of the long side
       gripYaw: yaw + Math.PI / 2, // jaws close across the narrow side
       count: xs.length,
+      range: reach, // how far the camera was from it: closer means more accurate
     };
   }
 }

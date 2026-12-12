@@ -132,10 +132,14 @@ export class Panel {
     this.hover = null; // age in samples while the pointer is over a chart
     this.rows = sim.joints.map((j) => this.buildRow(j, root, onHoverJoint));
     this.hoverNote = document.getElementById('hover-note');
+    this.picks = document.getElementById('picks');
+    this.pickTally = document.getElementById('pick-tally');
+    this.picksShown = '';
     this.tiles = {
       phase: document.getElementById('tile-phase'),
       payload: document.getElementById('tile-payload'),
-      power: document.getElementById('tile-power'),
+      belt: document.getElementById('tile-belt'),
+      beltSet: document.getElementById('tile-belt-set'),
       grip: document.getElementById('tile-grip'),
       clock: document.getElementById('tile-clock'),
       rate: document.getElementById('tile-rate'),
@@ -228,19 +232,36 @@ export class Panel {
       : `Reading ${(hover * SAMPLE_S).toFixed(2)} s ago`;
     this.hoverNote.classList.toggle('past', hover != null);
 
-    let power = 0;
-    for (const j of sim.arm) {
-      const s = sim.jointState(j);
-      power += Math.abs(s.tau * s.v);
-    }
     const grip = sim.fingers.reduce((a, f) => a + Math.abs(sim.jointState(f).tau), 0) / sim.fingers.length;
     const t = this.tiles;
     const set = (el, text) => { if (el.textContent !== text) el.textContent = text; };
     set(t.phase, sim.phase);
     set(t.payload, sim.held ? `${+(sim.held.mass * sim.massScale).toFixed(2)} kg` : 'None');
-    set(t.power, `${power.toFixed(0)} W`);
+    const belt = sim.tracker.belt;
+    set(t.belt, belt ? `${Math.hypot(belt[0], belt[1]).toFixed(3)} m/s` : '–');
+    set(t.beltSet, `set to ${sim.beltSpeed.toFixed(2)}`);
     set(t.grip, `${grip.toFixed(0)} N`);
     set(t.clock, `${sim.time.toFixed(1)} s`);
     set(t.rate, stats.paused ? 'Paused' : `${stats.rate.toFixed(2)}× real time`);
+    this.drawPicks();
+  }
+
+  /** The grasp log: newest attempt first, one row each. */
+  drawPicks() {
+    const { sim } = this;
+    const rows = sim.attempts.slice(-5).reverse().map((a) => {
+      const error = a.error != null ? `${(a.error * 1000).toFixed(a.error < 0.01 ? 1 : 0)} mm`
+        : a.result === 'gave up' ? '–' : 'over 250 mm';
+      const result = { picked: '✓ Picked', missed: '✕ Missed', 'gave up': '✕ Lost the box', pending: 'Gripping…' }[a.result];
+      const failed = a.result === 'missed' || a.result === 'gave up';
+      return `<tr class="${a.result === 'pending' ? 'pending' : ''}"><td>${a.belt.toFixed(2)} m/s</td><td>${(a.delay * 1000).toFixed(0)} ms</td>`
+        + `<td>${a.predict ? 'Prediction' : 'Last picture'}</td><td class="num">${error}</td><td class="${failed ? 'missed' : ''}">${result}</td></tr>`;
+    }).join('');
+    if (rows !== this.picksShown) {
+      this.picksShown = rows;
+      this.picks.innerHTML = rows;
+    }
+    const tally = sim.picked + sim.missed ? `${sim.picked} picked, ${sim.missed} missed` : 'None yet';
+    if (this.pickTally.textContent !== tally) this.pickTally.textContent = tally;
   }
 }

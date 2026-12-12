@@ -1,8 +1,8 @@
 // The physical world, described in MuJoCo's MJCF format: a 6-axis arm with a
-// parallel-jaw gripper on a pedestal, a source table with loose boxes and a
-// destination table. Units are SI (metres, kilograms, seconds, newtons).
+// parallel-jaw gripper on a pedestal, a conveyor belt that brings boxes past
+// it and a destination table. Units are SI (metres, kilograms, seconds, newtons).
 
-export const TABLE_TOP = 0.4; // height of both table surfaces
+export const TABLE_TOP = 0.4; // height of the belt surface and the table top
 
 // Arm joints, base to tool. `limit` is the motor's torque limit in N·m and
 // `vmax` is only the scale used for drawing speed (rad/s).
@@ -46,19 +46,27 @@ export const BOXES = [
   { name: 'box6', half: [0.030, 0.025, 0.025], mass: 0.15, color: '#b7b7a4' },
 ];
 
-// Where boxes start (a 2 x 3 grid on the source table, jittered at reset) and
-// where they are put down (a row of three, stacked two high).
-export const SPAWN_CELLS = [
-  [0.42, -0.2], [0.42, 0.0], [0.42, 0.2],
-  [0.62, -0.2], [0.62, 0.0], [0.62, 0.2],
+// The conveyor belt runs along world y, carrying boxes in the +y direction
+// from a feeder tunnel, past the robot, to a reject bin at the far end.
+export const BELT = {
+  x: 0.52, halfWidth: 0.15, // centre line and half the belt's width
+  start: -1.2, end: 0.62, // y of the two ends
+  feedY: -0.96, // where the feeder sets a box down (inside the tunnel)
+  tunnelEnd: -0.88,
+  speed: 0.15, minSpeed: 0.05, maxSpeed: 0.3, // m/s
+};
+// Boxes that are not on the belt wait out of sight inside the belt's base.
+export const PARKING = [
+  [0.45, -0.9], [0.59, -0.9], [0.45, -0.7], [0.59, -0.7], [0.45, -0.5], [0.59, -0.5],
 ];
+// Where boxes are put down: a row of three, stacked two high.
 export const PLACE_SLOTS = [
   [-0.17, 0.56], [0.0, 0.56], [0.17, 0.56],
 ];
 export const PLACE_GRIP_YAW = Math.PI / 2; // fingers close along world y there
 
-// The part of the world the camera searches for boxes: the source table top.
-export const SOURCE_ROI = [0.325, 0.715, -0.335, 0.335]; // xMin, xMax, yMin, yMax
+// The part of the world the camera searches for boxes: the open belt surface.
+export const BELT_ROI = [BELT.x - 0.145, BELT.x + 0.145, BELT.tunnelEnd + 0.04, BELT.end - 0.01]; // xMin, xMax, yMin, yMax
 
 function rgba(hex, a = 1) {
   const n = parseInt(hex.slice(1), 16);
@@ -75,10 +83,13 @@ export function buildModelXml() {
   const cam = CAMERA.pos.join(' ');
   const lens = CAMERA.pos.map((v, i) => v + 0.014 * look[i]).join(' ');
 
+  const beltHalf = (BELT.end - BELT.start) / 2, beltMid = (BELT.end + BELT.start) / 2;
+  const tunnelHalf = (BELT.tunnelEnd - BELT.start) / 2, tunnelMid = (BELT.tunnelEnd + BELT.start) / 2;
+
   const boxes = BOXES.map((b, i) => {
-    const [cx, cy] = SPAWN_CELLS[i];
+    const [cx, cy] = PARKING[i];
     return `
-    <body name="${b.name}" pos="${cx} ${cy} ${TABLE_TOP + b.half[2] + 0.01}">
+    <body name="${b.name}" pos="${cx} ${cy} ${b.half[2] + 0.002}">
       <freejoint name="${b.name}_free"/>
       <geom name="${b.name}_geom" class="box" type="box" size="${b.half.join(' ')}" mass="${b.mass}" rgba="${rgba(b.color)}"/>
     </body>`;
@@ -124,6 +135,13 @@ export function buildModelXml() {
     <default class="box">
       <geom condim="4" friction="0.9 0.01 0.0001"/>
     </default>
+    <!-- Belt frame and tunnel: looks only, nothing collides with them. -->
+    <default class="trim">
+      <geom contype="0" conaffinity="0" rgba="0.36 0.38 0.42 1"/>
+    </default>
+    <default class="bin">
+      <geom type="box" rgba="0.24 0.3 0.36 1"/>
+    </default>
     <default class="scenery">
       <geom rgba="0.55 0.5 0.44 1"/>
     </default>
@@ -132,8 +150,23 @@ export function buildModelXml() {
   <worldbody>
     <geom name="floor" type="plane" size="3 3 0.1" rgba="0.2 0.22 0.25 1"/>
     <geom name="pedestal" class="scenery" type="cylinder" size="0.11 ${TABLE_TOP / 2}" pos="0 0 ${TABLE_TOP / 2}" rgba="0.3 0.32 0.36 1"/>
-    <geom name="table_src" class="scenery" type="box" size="0.19 0.33 0.02" pos="0.52 0 ${TABLE_TOP - 0.02}"/>
-    <geom name="table_src_leg" class="scenery" type="box" size="0.15 0.29 ${(TABLE_TOP - 0.04) / 2}" pos="0.52 0 ${(TABLE_TOP - 0.04) / 2}" rgba="0.36 0.33 0.3 1"/>
+    <!-- Conveyor: surfacevel makes the top act as a moving surface, so
+         friction carries along whatever rests on it. -->
+    <geom name="belt" type="box" size="${BELT.halfWidth} ${beltHalf} 0.02" pos="${BELT.x} ${beltMid} ${TABLE_TOP - 0.02}"
+          surfacevel="0 ${BELT.speed} 0" friction="1 0.005 0.0001" rgba="0.13 0.14 0.16 1"/>
+    <geom class="trim" type="box" size="${BELT.halfWidth} ${beltHalf} ${(TABLE_TOP - 0.04) / 2}" pos="${BELT.x} ${beltMid} ${(TABLE_TOP - 0.04) / 2}" rgba="0.3 0.32 0.36 1"/>
+    <geom class="trim" type="box" size="0.012 ${beltHalf + 0.02} 0.03" pos="${BELT.x - BELT.halfWidth - 0.012} ${beltMid} ${TABLE_TOP - 0.036}"/>
+    <geom class="trim" type="box" size="0.012 ${beltHalf + 0.02} 0.03" pos="${BELT.x + BELT.halfWidth + 0.012} ${beltMid} ${TABLE_TOP - 0.036}"/>
+    <!-- Feeder tunnel over the start of the belt. -->
+    <geom class="trim" type="box" size="0.01 ${tunnelHalf} 0.12" pos="${BELT.x - BELT.halfWidth - 0.014} ${tunnelMid} ${TABLE_TOP + 0.1}"/>
+    <geom class="trim" type="box" size="0.01 ${tunnelHalf} 0.12" pos="${BELT.x + BELT.halfWidth + 0.014} ${tunnelMid} ${TABLE_TOP + 0.1}"/>
+    <geom class="trim" type="box" size="${BELT.halfWidth + 0.024} ${tunnelHalf} 0.01" pos="${BELT.x} ${tunnelMid} ${TABLE_TOP + 0.23}"/>
+    <geom class="trim" type="box" size="${BELT.halfWidth + 0.024} 0.01 0.12" pos="${BELT.x} ${BELT.start - 0.01} ${TABLE_TOP + 0.1}"/>
+    <!-- Reject bin: boxes the robot did not take drop off the end into it. -->
+    <geom class="bin" size="${BELT.halfWidth + 0.03} 0.008 0.16" pos="${BELT.x} ${BELT.end - 0.008} 0.16"/>
+    <geom class="bin" size="${BELT.halfWidth + 0.03} 0.008 0.13" pos="${BELT.x} ${BELT.end + 0.4} 0.13"/>
+    <geom class="bin" size="0.008 0.2 0.13" pos="${BELT.x - BELT.halfWidth - 0.03} ${BELT.end + 0.2} 0.13"/>
+    <geom class="bin" size="0.008 0.2 0.13" pos="${BELT.x + BELT.halfWidth + 0.03} ${BELT.end + 0.2} 0.13"/>
     <geom name="table_dst" class="scenery" type="box" size="0.3 0.14 0.02" pos="0 0.56 ${TABLE_TOP - 0.02}"/>
     <geom name="table_dst_leg" class="scenery" type="box" size="0.26 0.1 ${(TABLE_TOP - 0.04) / 2}" pos="0 0.56 ${(TABLE_TOP - 0.04) / 2}" rgba="0.36 0.33 0.3 1"/>
 

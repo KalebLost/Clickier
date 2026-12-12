@@ -1,12 +1,14 @@
-// Physics and robot control. No rendering in here, so the same file runs in
+// Physics, the cell's equipment (belt, feeder, camera feed) and robot
+// control. No rendering in here, so the same file runs in
 // the browser and headlessly under Node (see test/pick.test.mjs).
 
 import loadMujoco from '../vendor/mujoco/mujoco.js';
 import {
-  ARM_JOINTS, FINGER_JOINTS, FINGER_MAX, BOXES, SPAWN_CELLS, PLACE_SLOTS,
-  PLACE_GRIP_YAW, TABLE_TOP, SOURCE_ROI, CAMERA, TCP_Z, buildModelXml,
+  ARM_JOINTS, FINGER_JOINTS, FINGER_MAX, BOXES, PARKING, PLACE_SLOTS,
+  PLACE_GRIP_YAW, TABLE_TOP, BELT, BELT_ROI, CAMERA, TCP_Z, buildModelXml,
 } from './model.js';
 import { DepthCamera } from './perception.js';
+import { Tracker } from './tracker.js';
 
 const HOME_Q = [0, 0.3, 1.5, 0, 1.3416, 0]; // elbow up, tool pointing down
 const TRANSIT_Z = TABLE_TOP + 0.3; // carrying height of the tool point
@@ -19,11 +21,14 @@ const CAM_SIDE = CAMERA.pos[1];
 const CAM_ABOVE_TCP = TCP_Z - CAMERA.pos[2];
 // Hovering this far above a box puts its top in the middle of the picture.
 const LOOK_STANDOFF = CAM_SIDE / Math.tan(CAMERA.tilt) - CAM_ABOVE_TCP;
-// Scanning pose: camera over the near edge of the source table, 0.45 m up,
-// looking outward across it so the whole table top is in view.
-const SURVEY_YAW = -Math.PI / 2;
-const SURVEY_TCP = [SOURCE_ROI[0] - 0.025 + CAM_SIDE, 0, TABLE_TOP + 0.45 - CAM_ABOVE_TCP];
+// Watching pose: camera 0.45 m above the belt, looking upstream, so that
+// boxes are seen for about half a metre before they come within reach.
+const WATCH_YAW = Math.PI;
+const WATCH_TCP = [BELT.x, -0.25 - CAM_SIDE, TABLE_TOP + 0.45 - CAM_ABOVE_TCP];
 const MAX_GRIP_WIDTH = 2 * (FINGER_MAX - 0.012);
+const MAX_REACH = 0.73; // how far from its base the arm can comfortably grasp
+const FRAME_PERIOD = 0.1; // the camera takes ten pictures a second
+export const CAMERA_DELAY = { initial: 0.15, max: 0.5 }; // seconds from taking a picture to having it
 
 let mujocoPromise = null;
 export function loadEngine() {
@@ -129,6 +134,12 @@ export class Sim {
     this.boxGeoms = new Map(this.boxes.map((b) => [b.gid, b]));
     this.massScale = 1;
     this.camera = new DepthCamera(this);
+    this.tracker = new Tracker();
+    this.beltGeom = id(obj.mjOBJ_GEOM, 'belt');
+    this.beltSpeed = BELT.speed; // m/s
+    this.cameraDelay = CAMERA_DELAY.initial; // s
+    this.predict = true; // aim with the prediction model (false: aim at the newest picture)
+    this.onCapture = null; // the display hooks in here to keep the matching colour picture
 
     this.rand = mulberry32(seed);
     this.cameraNoise = mulberry32(seed ^ 0x5eed);
@@ -180,8 +191,9 @@ export class Sim {
     const contacts = this.data.contact;
     for (let i = 0; i < n; i++) {
       const c = contacts.get(i);
+      const box = this.boxGeoms.get(c.geom2) ?? this.boxGeoms.get(c.geom1);
       const onGeom2 = this.boxGeoms.has(c.geom2);
-      if (onGeom2 || this.boxGeoms.has(c.geom1)) {
+      if (box && box.state !== 'parked') { // boxes waiting in the feeder are out of sight
         this.mujoco.mj_contactForce(this.model, this.data, i, this.forceBuf);
         const f = this.forceBuf.GetView();
         const fr = c.frame;
@@ -194,6 +206,12 @@ export class Sim {
     }
     contacts.delete();
     return out;
+  }
+
+  /** Change how fast the belt runs (m/s). */
+  setBeltSpeed(v) {
+    this.beltSpeed = v;
+    this.model.geom_surfacevel[6 * this.beltGeom + 1] = v;
   }
 
   /** Scale every box's mass (and inertia) to see the motors work harder. */
@@ -209,7 +227,7 @@ export class Sim {
 
   // ---- reset ----------------------------------------------------------------
 
-  /** Full reset: arm at home, boxes scattered afresh on the source table. */
+  /** Full reset: arm at home, every box back in the feeder. */
   reset() {
     const { mujoco, model, data } = this;
     mujoco.mj_resetData(model, data);
@@ -221,24 +239,34 @@ export class Sim {
     this.fingers.forEach((f) => { data.qpos[f.qadr] = FINGER_MAX; });
     this.jointMove = false;
     this.cycle = 0;
+    this.beltTravel = 0; // how far the belt has run, for drawing its surface
+    this.attempts = []; // one entry per grasp attempt, newest last
+    this.picked = 0;
+    this.missed = 0;
     this.newCycle();
   }
 
-  /** Put the boxes back on the source table and start the routine again.
+  /** Put every box back in the feeder and start the routine again.
    *  The arm is left wherever it is (home, at the end of a cycle). */
   newCycle() {
     const { mujoco, model, data } = this;
-    this.scatterBoxes();
+    this.boxes.forEach((b) => this.park(b));
+    this.queue = [...this.boxes]; // boxes waiting in the feeder, next one first
+    this.lastFeed = -Infinity;
+    this.ready = false; // the robot's "send me a box" signal to the feeder
     mujoco.mj_forward(model, data);
 
     this.planForward();
     const pose = this.planPose();
     this.target = { pos: pose.pos, yaw: pose.yaw };
-    this.homePos = [...pose.pos];
     this.phase = 'Starting';
-    this.lastLook = null; // the most recent camera measurement
-    this.seen = []; // boxes found by the last scan and not yet dealt with
-    this.aim = null; // the camera's current estimate of the box being picked
+    this.tracker.reset();
+    this.inFlight = []; // pictures taken but not yet delivered
+    this.nextShot = this.time;
+    this.frameCount = 0;
+    this.lastFrame = null; // the newest picture the robot has received
+    this.chase = null; // the tracked box the robot is going for
+    this.aim = null; // where the robot currently believes that box is
     this.held = null;
     this.placed = 0;
     this.stackTop = PLACE_SLOTS.map(() => TABLE_TOP); // height of each stack so far
@@ -246,18 +274,84 @@ export class Sim {
     this.writeControls();
   }
 
-  scatterBoxes() {
-    const { qpos, qvel } = this.data;
-    this.boxes.forEach((b, i) => {
-      const [cx, cy] = SPAWN_CELLS[i];
-      const yaw = (this.rand() - 0.5) * Math.PI;
-      qpos.set([
-        cx + (this.rand() - 0.5) * 0.04, cy + (this.rand() - 0.5) * 0.04,
-        TABLE_TOP + b.half[2] + 0.015,
-        Math.cos(yaw / 2), 0, 0, Math.sin(yaw / 2),
-      ], b.qadr);
-      qvel.fill(0, b.dof, b.dof + 6);
-    });
+  // ---- the cell around the robot: feeder, belt, camera feed -------------------
+  // This is plant equipment, not the robot's brain, so it is allowed to know
+  // where the boxes really are (think of light barriers and a return chute).
+
+  park(b) {
+    const [x, y] = PARKING[this.boxes.indexOf(b)];
+    this.data.qpos.set([x, y, b.half[2] + 0.002, 1, 0, 0, 0], b.qadr);
+    this.data.qvel.fill(0, b.dof, b.dof + 6);
+    b.state = 'parked';
+    b.floorTime = 0;
+  }
+
+  /** Set a box down at the start of the belt, already moving with it. */
+  feed(b) {
+    const yaw = (this.rand() - 0.5) * Math.PI;
+    this.data.qpos.set([
+      BELT.x + (this.rand() - 0.5) * 0.1, BELT.feedY, TABLE_TOP + b.half[2] + 0.002,
+      Math.cos(yaw / 2), 0, 0, Math.sin(yaw / 2),
+    ], b.qadr);
+    this.data.qvel.set([0, this.beltSpeed, 0, 0, 0, 0], b.dof);
+    b.state = 'out';
+    b.floorTime = 0;
+    this.lastFeed = this.time;
+  }
+
+  feederStep() {
+    const { xpos } = this.data;
+    let entranceBusy = false;
+    for (const b of this.boxes) {
+      if (b.state !== 'out') continue;
+      const x = xpos[3 * b.bid], y = xpos[3 * b.bid + 1], z = xpos[3 * b.bid + 2];
+      if (z < 0.25) {
+        // In the reject bin (or dropped on the floor): back to the feeder.
+        b.floorTime += this.dt;
+        if (b.floorTime > 1.5) {
+          this.park(b);
+          this.queue.push(b);
+        }
+      } else {
+        b.floorTime = 0;
+        if (Math.abs(x - BELT.x) < 0.2 && y < -0.2 && z < TABLE_TOP + 0.15) entranceBusy = true;
+      }
+    }
+    // One box at a time: the next is released when the robot is free and the
+    // previous one has moved on.
+    if (this.ready && !entranceBusy && this.queue.length && this.time - this.lastFeed > 0.8) {
+      this.feed(this.queue.shift());
+    }
+  }
+
+  /** The camera takes a picture every 100 ms. Each picture reaches the robot
+   *  only after the camera delay, stamped with the time it was taken. */
+  cameraStep() {
+    const now = this.time;
+    if (now >= this.nextShot - 1e-9) {
+      this.nextShot += FRAME_PERIOD;
+      if (this.nextShot < now) this.nextShot = now + FRAME_PERIOD;
+      this.camera.capture(this.cameraNoise);
+      const found = this.camera.detect({ planeZ: TABLE_TOP, roi: BELT_ROI })
+        .filter((d) => d.height < 0.13 && d.length < 0.17 && d.width > 0.025 && d.width <= MAX_GRIP_WIDTH);
+      // The positions the physics reports belong to the start of the last step.
+      const frame = { seq: this.frameCount++, time: now - this.dt, found, ...this.camera.snapshot() };
+      this.inFlight.push(frame);
+      this.onCapture?.(frame);
+    }
+    while (this.inFlight.length && this.inFlight[0].time + this.cameraDelay <= now) {
+      const frame = this.inFlight.shift();
+      this.lastFrame = frame;
+      // A new picture nudges each estimate by a millimetre or so. Note the
+      // size of the jump so the aim point can glide to the new answer.
+      const before = this.tracker.tracks.map((tr) => [tr, this.tracker.predict(tr, now)]);
+      this.tracker.update(frame.found, frame.time, now);
+      for (const [tr, was] of before) {
+        const is = this.tracker.predict(tr, now);
+        tr.glide.x += was.x - is.x;
+        tr.glide.y += was.y - is.y;
+      }
+    }
   }
 
   // ---- planning: inverse kinematics on the ghost arm ------------------------
@@ -326,6 +420,9 @@ export class Sim {
   /** Advance the world by one physics step (1 ms). */
   step() {
     const prev = [...this.qDes];
+    this.cameraStep();
+    this.feederStep();
+    this.followPictures();
     const r = this.routine.next();
     if (r.done) this.routine = this.mainRoutine();
     if (!this.jointMove) this.ikStep();
@@ -335,6 +432,7 @@ export class Sim {
     }
     this.writeControls();
     this.mujoco.mj_step(this.model, this.data);
+    this.beltTravel += this.beltSpeed * this.dt;
   }
 
   // ---- task: the pick-and-place routine --------------------------------------
@@ -357,7 +455,7 @@ export class Sim {
     const th0 = Math.atan2(from.pos[1], from.pos[0]);
     const th1 = th0 + wrapPi(Math.atan2(pos[1], pos[0]) - th0);
     const rel0 = from.yaw - th0; // jaw direction relative to the bearing
-    const rel1 = rel0 + (exactYaw ? wrapPi : wrapHalfPi)(yaw - th1 - rel0);
+    const rel1 = this.unwind(rel0 + (exactYaw ? wrapPi : wrapHalfPi)(yaw - th1 - rel0), rel0, exactYaw ? 2 * Math.PI : Math.PI);
     const z0 = from.pos[2];
     const dist = Math.hypot(r1 - r0, 0.5 * (r0 + r1) * (th1 - th0), pos[2] - z0);
     const T = Math.max(dist / speed, Math.abs(rel1 - rel0) / 1.6, 0.25);
@@ -373,6 +471,20 @@ export class Sim {
       yield;
     }
     yield* this.wait(0.08); // let the arm settle on the target
+  }
+
+  /** Several jaw directions are as good as each other (any half turn apart,
+   *  or a full turn when the camera's side matters). Normally the nearest one
+   *  is used, but nearest every time can wind the last joint up to its stop
+   *  over a few moves. If this choice would turn it too far from centre, take
+   *  the next one round instead. `rel` is the jaw direction relative to the
+   *  arm's bearing; the last joint turns one-for-one against it. */
+  unwind(rel1, rel0, period) {
+    const j6 = this.qDes[5] - (rel1 - rel0);
+    const limit = period > 4 ? 1.1 * Math.PI : 0.75 * Math.PI;
+    if (j6 > limit) return rel1 + period;
+    if (j6 < -limit) return rel1 - period;
+    return rel1;
   }
 
   /** Drive the jaws to a half-opening and wait until they stop moving. */
@@ -408,25 +520,79 @@ export class Sim {
     this.target = { pos: pose.pos, yaw: pose.yaw };
   }
 
+  /** Like moveTo, but toward a goal that is itself moving: `goal()` returns
+   *  where the tool point should be right now. The move blends from the
+   *  starting pose into the goal, so it ends travelling along with it.
+   *  Returns the jaw direction it ended with. */
+  *meet(goal, yaw, speed = 0.55) {
+    const from = this.target;
+    const r0 = Math.hypot(from.pos[0], from.pos[1]);
+    const th0 = Math.atan2(from.pos[1], from.pos[0]);
+    const z0 = from.pos[2];
+    const bearing = (g) => th0 + wrapPi(Math.atan2(g[1], g[0]) - th0);
+    const g0 = goal();
+    const rel0 = from.yaw - th0;
+    const rel1 = this.unwind(rel0 + wrapHalfPi(yaw - bearing(g0) - rel0), rel0, Math.PI);
+    const yawEnd = bearing(g0) + rel1;
+    const dist = Math.hypot(Math.hypot(g0[0], g0[1]) - r0, r0 * (bearing(g0) - th0), g0[2] - z0);
+    const T = Math.max(dist / speed, Math.abs(rel1 - rel0) / 1.6, 0.5);
+    const t0 = this.time;
+    for (;;) {
+      const s = minJerk(clamp((this.time - t0) / T, 0, 1));
+      const g = goal();
+      const r = r0 + (Math.hypot(g[0], g[1]) - r0) * s, th = th0 + (bearing(g) - th0) * s;
+      this.target = {
+        pos: [r * Math.cos(th), r * Math.sin(th), z0 + (g[2] - z0) * s],
+        yaw: from.yaw + (yawEnd - from.yaw) * s,
+      };
+      if (this.time - t0 >= T) break;
+      yield;
+    }
+    return yawEnd;
+  }
+
   // ---- seeing ------------------------------------------------------------------
   // From here on the controller never reads a box's true position from the
-  // physics. All it knows about the boxes comes from the gripper camera.
+  // physics. All it knows about the boxes comes from the gripper camera's
+  // pictures, which arrive late, and from the tracker built on them.
 
-  /** Take a depth image and return the boxes found on the source table. */
-  look() {
-    const found = this.camera.capture(this.cameraNoise).detect({ planeZ: TABLE_TOP, roi: SOURCE_ROI });
-    this.lastLook = { time: this.time, found };
-    return found;
+  /** Where the robot takes a tracked box to be at this moment.
+   *  With prediction: the model's answer for now. Without: wherever the
+   *  newest picture showed it, as if no time had passed since. */
+  estimate(track, time = this.time) {
+    if (this.predict) {
+      const p = this.tracker.predict(track, time);
+      return { x: p.x + track.glide.x, y: p.y + track.glide.y, vx: p.vx, vy: p.vy };
+    }
+    return { x: track.stale.x, y: track.stale.y, vx: 0, vy: 0 };
+  }
+
+  /** Every new picture moves the aim point a little (with prediction) or a
+   *  lot (without). Spread each jump over about a twentieth of a second so
+   *  the arm does not jerk. Runs every step. */
+  followPictures() {
+    const k = this.dt / 0.05;
+    for (const tr of this.tracker.tracks) {
+      tr.glide.x -= tr.glide.x * k;
+      tr.glide.y -= tr.glide.y * k;
+      tr.stale ??= { ...tr.seen };
+      tr.stale.x += (tr.seen.x - tr.stale.x) * k;
+      tr.stale.y += (tr.seen.y - tr.stale.y) * k;
+    }
+    if (this.chase) {
+      const e = this.estimate(this.chase);
+      this.aim = { ...this.chase.shape, x: e.x, y: e.y };
+    }
   }
 
   /** How to grasp a detected box: jaw direction and half the width to span.
    *  Jaws go across the narrow side; if the top is nearly square either side
    *  will do, so take the one needing less wrist rotation. */
-  graspOf(det) {
+  graspOf(det, nearYaw = this.target.yaw) {
     const across = { yaw: det.gripYaw, half: det.width / 2 };
     const along = { yaw: det.yaw, half: det.length / 2 };
     if (det.length > MAX_GRIP_WIDTH || det.length - det.width > 0.012) return across;
-    const turn = (g) => Math.abs(wrapHalfPi(g.yaw - this.target.yaw));
+    const turn = (g) => Math.abs(wrapHalfPi(g.yaw - nearYaw));
     return turn(along) < turn(across) ? along : across;
   }
 
@@ -437,45 +603,29 @@ export class Sim {
 
   /** For the display only: which box is physically in the gripper. */
   boxInGripper() {
-    const tcp = this.tcpPos();
-    let best = null, bestDist = 0.09;
-    for (const b of this.boxes) {
-      const p = this.boxPose(b).pos;
-      const d = Math.hypot(p[0] - tcp[0], p[1] - tcp[1], p[2] - tcp[2]);
-      if (d < bestDist) { best = b; bestDist = d; }
+    return this.nearestBox(this.tcpPos(), 0.09)?.box ?? null;
+  }
+
+  /** For the display and the pick log only: the box nearest a point. */
+  nearestBox(p, within = Infinity) {
+    let best = null;
+    for (const box of this.boxes) {
+      if (box.state === 'parked') continue;
+      const q = this.boxPose(box).pos;
+      const dist = p.length > 2 ? Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]) : Math.hypot(q[0] - p[0], q[1] - p[1]);
+      if (dist < within && (!best || dist < best.dist)) best = { box, dist };
     }
     return best;
   }
 
-  *survey() {
-    this.phase = 'Scanning the table';
-    this.aim = null;
-    this.gripTarget = FINGER_MAX;
-    yield* this.moveTo(SURVEY_TCP, SURVEY_YAW, 0.6, true);
-    yield* this.wait(0.25); // let the picture settle
-    return this.look().filter((d) => {
-      const reach = Math.hypot(d.x, d.y);
-      return reach > 0.28 && reach < 0.74 && d.width <= MAX_GRIP_WIDTH;
-    });
-  }
-
   *mainRoutine() {
-    this.phase = 'Boxes settling';
-    yield* this.wait(0.8);
-    let failures = 0;
-    for (let scan = 0; scan < 12 && failures < 5; scan++) {
-      // Scan, then work through what was found, biggest first so that the
-      // large boxes end up at the bottom of the stacks.
-      this.seen = yield* this.survey();
-      if (!this.seen.length) break;
-      this.seen.sort((a, b) => b.length * b.width - a.length * a.width);
-      while (this.seen.length) {
-        const ok = yield* this.pickAndPlace(this.seen.shift());
-        if (!ok) { failures++; break; } // things may have moved: scan again
-      }
+    this.phase = 'Starting';
+    yield* this.wait(0.4);
+    while (this.placed < this.boxes.length) {
+      const track = yield* this.watchBelt();
+      const got = yield* this.pickFromBelt(track);
+      if (got) yield* this.placeOnStack(got);
     }
-    this.seen = [];
-    this.aim = null;
     this.phase = 'Returning home';
     yield* this.moveHome();
     this.phase = 'Cycle complete';
@@ -484,85 +634,191 @@ export class Sim {
     this.newCycle();
   }
 
-  *pickAndPlace(estimate) {
-    // 1. Hover above where the scan saw the box and take a close-up. The scan
-    //    is coarse (the table is far away); the close-up is good to a millimetre
-    //    or two. Repeat if the close-up moved the estimate much.
-    let aim = estimate;
-    let grasp = this.graspOf(aim);
-    this.aim = aim;
-    this.phase = 'Moving to a box';
-    for (let tries = 0; ; tries++) {
-      this.gripTarget = Math.min(FINGER_MAX, grasp.half + 0.02);
-      yield* this.moveTo([aim.x, aim.y, aim.top + LOOK_STANDOFF], grasp.yaw);
-      this.phase = 'Locating the box';
-      yield* this.wait(0.2);
-      let seen = null, seenDist = 0.05;
-      for (const d of this.look()) {
-        const dist = Math.hypot(d.x - aim.x, d.y - aim.y);
-        if (dist < seenDist && d.width <= MAX_GRIP_WIDTH) { seen = d; seenDist = dist; }
+  /** Go and look up the belt until a box comes along that can be caught. */
+  *watchBelt() {
+    this.chase = null;
+    this.aim = null;
+    this.gripTarget = FINGER_MAX;
+    this.ready = true;
+    this.phase = 'Returning to the belt';
+    yield* this.moveTo(WATCH_TCP, WATCH_YAW, 0.7, true);
+    this.phase = 'Watching the belt';
+    for (;;) {
+      // Furthest along first: it is the one about to get away.
+      const tracks = [...this.tracker.tracks].sort((a, b) => b.y.p - a.y.p);
+      for (const tr of tracks) {
+        if (tr.hits < 3 || tr.passedUp) continue;
+        const verdict = this.canCatch(tr);
+        if (verdict === 'go') return tr;
+        if (verdict === 'too late') tr.passedUp = true;
       }
-      if (!seen) {
-        this.aim = null;
-        return false; // not where the scan said: go back and scan again
-      }
-      const turned = Math.abs(wrapHalfPi(this.graspOf(seen).yaw - grasp.yaw));
-      aim = seen;
-      grasp = this.graspOf(aim);
-      this.aim = aim;
-      if ((seenDist < 0.006 && turned < 0.1 && !seen.clipped) || tries >= 2) break;
+      yield;
     }
+  }
 
-    // 2. Descend around it. The box stands on the table, so its underside is
-    //    at table height and its middle is halfway up to the measured top.
+  /** Is there time to get to this box, grip it and lift it before the belt
+   *  carries it out of reach? Uses the robot's estimate of its motion. */
+  canCatch(track) {
+    const e = this.estimate(track);
+    const tcp = this.target.pos;
+    const hoverZ = track.shape.top + LOOK_STANDOFF;
+    const tMeet = 0.5 + Math.hypot(e.x - tcp[0], e.y - tcp[1], hoverZ - tcp[2]) / 0.55; // allows for turning the wrist
+    const tDone = tMeet + 0.3 + this.cameraDelay + 0.45 + 0.5 + 0.4; // track, descend, grip, start lifting
+    const reach = (t) => Math.hypot(e.x + e.vx * t, e.y + e.vy * t);
+    if (reach(tMeet) > MAX_REACH) return e.y < 0 ? 'wait' : 'too late';
+    if (reach(tDone) > MAX_REACH) return 'too late';
+    return 'go';
+  }
+
+  *pickFromBelt(track) {
+    this.ready = false;
+    this.chase = track;
+    track.keep = true; // do not forget it while the camera cannot see it
+    let grasp = this.graspOf(track.shape);
+    const hover = () => {
+      const e = this.estimate(track);
+      return [e.x, e.y, track.shape.top + LOOK_STANDOFF];
+    };
+    const outOfReach = () => Math.hypot(this.target.pos[0], this.target.pos[1]) > MAX_REACH + 0.04;
+
+    // 1. Catch up with the box: swing over to where it will be and end up
+    //    travelling along above it, camera looking straight down at it.
+    this.phase = 'Catching up with a box';
+    this.gripTarget = Math.min(FINGER_MAX, grasp.half + 0.02);
+    let yaw = yield* this.meet(hover, grasp.yaw);
+
+    // 2. Ride along and wait for close-up pictures: from this near they are
+    //    good to a millimetre, where the view from across the belt is not.
+    this.phase = 'Tracking the box';
+    const arrived = this.time;
+    for (;;) {
+      const closeUps = track.closeUps.filter((t) => t > arrived).length;
+      const waited = this.time - arrived;
+      if (closeUps >= 3 || waited > 0.5 + this.cameraDelay) break;
+      const e = this.estimate(track);
+      if (Math.hypot(e.x + e.vx * 1.4, e.y + e.vy * 1.4) > MAX_REACH) break; // no time left to wait
+      grasp = this.graspOf(track.shape, yaw);
+      yaw += clamp(wrapHalfPi(grasp.yaw - yaw), -2 * this.dt, 2 * this.dt);
+      this.gripTarget = Math.min(FINGER_MAX, grasp.half + 0.02);
+      this.target = { pos: hover(), yaw };
+      yield;
+    }
+    if (this.time - track.time > 1.5) return yield* this.giveUp(track, 'Lost sight of the box');
+
+    // 3. Descend around it, still travelling with it. The box stands on the
+    //    belt, so its middle is halfway up to the measured top. Part-way down
+    //    the camera is too close to see it: from then on only the model knows
+    //    where the box is.
+    const shape = track.shape;
     const graspZ = Math.max(
-      (aim.top + TABLE_TOP) / 2,
-      aim.top - (PALM_ABOVE_TCP - 0.007),
+      (shape.top + TABLE_TOP) / 2,
+      shape.top - (PALM_ABOVE_TCP - 0.007),
       TABLE_TOP + FINGERTIP_BELOW_TCP + 0.006,
     );
-    this.gripTarget = Math.min(FINGER_MAX, grasp.half + 0.02);
+    const follow = (z) => {
+      const e = this.estimate(track);
+      this.target = { pos: [e.x, e.y, z], yaw };
+    };
+    const ride = function* (z0, z1, T) {
+      for (let t0 = this.time; ;) {
+        const u = clamp((this.time - t0) / T, 0, 1);
+        follow(z0 + (z1 - z0) * minJerk(u));
+        if (u >= 1) return;
+        yield;
+      }
+    }.bind(this);
     this.phase = 'Descending';
-    yield* this.moveTo([aim.x, aim.y, graspZ], grasp.yaw, 0.2);
+    yield* ride(shape.top + LOOK_STANDOFF, graspZ, 0.45);
+    if (outOfReach()) return yield* this.giveUp(track, 'The box got out of reach');
 
-    // 3. Close the jaws. If they shut completely there was nothing there.
+    // 4. Close the jaws while moving with the box.
     this.phase = 'Gripping';
-    yield* this.grip(0);
-    if (!this.holding()) return yield* this.giveUp('Missed the box');
+    const attempt = this.logAttempt();
+    this.gripTarget = 0;
+    for (let t0 = this.time; ;) {
+      follow(graspZ);
+      yield;
+      const t = this.time - t0;
+      const moving = this.fingers.some((f) => Math.abs(this.data.qvel[f.dof]) > 0.003);
+      if ((t > 0.2 && !moving) || t > 1.5) break;
+    }
+    yield* ride(graspZ, graspZ, 0.12); // let the grip force build
+    if (!this.holding()) return yield* this.giveUp(track, 'Missed the box', attempt);
 
-    // 4. Lift.
+    // 5. Lift, easing off the belt's speed on the way up.
     this.phase = 'Lifting';
     this.held = this.boxInGripper();
-    this.aim = null; // the estimate is of where the box was, not where it is going
-    yield* this.moveTo([aim.x, aim.y, TRANSIT_Z], grasp.yaw, 0.3);
-    if (!this.holding()) return yield* this.giveUp('Dropped the box');
+    this.chase = null;
+    this.aim = null;
+    const e = this.estimate(track);
+    this.tracker.drop(track);
+    const [x0, y0] = this.target.pos;
+    let x = x0, y = y0;
+    for (let t0 = this.time, T = 0.8; ;) {
+      const u = clamp((this.time - t0) / T, 0, 1);
+      x += e.vx * (1 - minJerk(u)) * this.dt;
+      y += e.vy * (1 - minJerk(u)) * this.dt;
+      this.target = { pos: [x, y, graspZ + (TRANSIT_Z - graspZ) * minJerk(u)], yaw };
+      if (u >= 1) break;
+      yield;
+    }
+    yield* this.wait(0.08);
+    if (!this.holding()) return yield* this.giveUp(track, 'Dropped the box', attempt);
+    attempt.result = 'picked';
+    this.picked++;
+    return { shape, grasp, graspZ };
+  }
 
-    // 5. Carry it over to the next slot.
+  /** Carry the box in the jaws over to the next slot and set it down. */
+  *placeOnStack({ shape, grasp, graspZ }) {
     this.phase = 'Carrying the box';
     const slot = this.placed % PLACE_SLOTS.length;
     const [sx, sy] = PLACE_SLOTS[slot];
     yield* this.moveTo([sx, sy, TRANSIT_Z], PLACE_GRIP_YAW);
-    if (!this.holding()) return yield* this.giveUp('Dropped the box');
+    if (!this.holding()) return yield* this.giveUp(null, 'Dropped the box on the way');
 
-    // 6. Lower until its underside is just above whatever it will rest on:
-    //    the table, or the box already placed there (whose height was measured).
+    // Lower until its underside is just above whatever it will rest on: the
+    // table, or the box already placed there (whose height was measured).
     const placeZ = this.stackTop[slot] + 0.003 + (graspZ - TABLE_TOP);
     yield* this.moveTo([sx, sy, placeZ + 0.06], PLACE_GRIP_YAW);
     this.phase = 'Placing';
     yield* this.moveTo([sx, sy, placeZ], PLACE_GRIP_YAW, 0.12);
 
-    // 7. Let go and back away upward.
+    // Let go and back away upward.
     this.phase = 'Releasing';
     yield* this.grip(Math.min(FINGER_MAX, grasp.half + 0.025));
     this.held = null;
-    this.stackTop[slot] += aim.height;
+    this.stackTop[slot] += shape.height;
     this.placed++;
+    this.ready = this.placed < this.boxes.length;
     this.phase = 'Retreating';
     yield* this.moveTo([sx, sy, placeZ + 0.12], PLACE_GRIP_YAW, 0.3);
     return true;
   }
 
-  *giveUp(why) {
-    this.phase = `${why}, scanning again`;
+  /** Note a grasp attempt for the pick log. The aim error is measured against
+   *  the box's true position, which only the log gets to see. */
+  logAttempt(result = 'pending') {
+    const near = result === 'pending' ? this.nearestBox(this.target.pos.slice(0, 2), 0.25) : null;
+    const attempt = {
+      time: this.time, belt: this.beltSpeed, delay: this.cameraDelay, predict: this.predict,
+      error: near ? near.dist : null, // null: never got as far as closing, or over 250 mm off
+      result,
+    };
+    this.attempts.push(attempt);
+    if (this.attempts.length > 40) this.attempts.shift();
+    return attempt;
+  }
+
+  *giveUp(track, why, attempt = null) {
+    this.phase = why;
+    if (track) {
+      (attempt ?? this.logAttempt('gave up')).result = attempt ? 'missed' : 'gave up';
+      this.missed++;
+      track.passedUp = true;
+      track.keep = false;
+    }
+    this.chase = null;
     this.held = null;
     this.aim = null;
     yield* this.grip(FINGER_MAX);

@@ -51,9 +51,20 @@ async function start() {
     $('mass-out').textContent = `×${k}`;
     sim.setMassScale(k);
   });
+  $('belt').addEventListener('input', (e) => {
+    const v = Number(e.target.value);
+    $('belt-out').textContent = `${v.toFixed(2)} m/s`;
+    sim.setBeltSpeed(v);
+  });
+  $('delay').addEventListener('input', (e) => {
+    const ms = Number(e.target.value);
+    $('delay-out').textContent = `${ms} ms`;
+    sim.cameraDelay = ms / 1000;
+  });
+  $('aim').addEventListener('change', (e) => { sim.predict = e.target.value === 'predict'; });
   $('cam-mode').addEventListener('change', (e) => {
     view.cameraMode = e.target.value;
-    view.cam.lastShot = -Infinity; // refresh the picture straight away
+    view.cam.painted = null; // repaint the depth picture straight away
   });
   for (const key of ['torque', 'speed', 'contact', 'labels', 'camera']) {
     $(`show-${key}`).addEventListener('change', (e) => { view.show[key] = e.target.checked; });

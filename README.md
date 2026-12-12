@@ -32,5 +32,6 @@ Then open <http://localhost:8000>.
 ## Also in this repository
 
 - [`robot-sim/`](robot-sim/): a browser physics simulation of a robot arm
-  picking up and stacking boxes, showing every joint's torque and speed.
+  taking boxes off a moving belt and stacking them, with a delayed gripper
+  camera, a prediction model, and every joint's torque and speed on show.
   With the web server above running, open <http://localhost:8000/robot-sim/>.

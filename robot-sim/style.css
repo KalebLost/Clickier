@@ -34,7 +34,7 @@ body {
 .viewport canvas { display: block; touch-action: none; }
 .stage-head { position: absolute; left: 20px; top: 16px; right: 20px; pointer-events: none; }
 .stage-head h1 { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: 0.01em; text-wrap: balance; }
-.stage-head p { margin: 2px 0 0; color: var(--dim); font-size: 13px; }
+.stage-head p { margin: 2px 0 0; color: var(--dim); font-size: 13px; max-width: min(56ch, calc(100% - 350px)); text-wrap: pretty; }
 
 .loading {
   position: absolute; inset: 0; display: grid; place-items: center; padding: 24px;
@@ -73,6 +73,8 @@ button:focus-visible, input:focus-visible + span, input[type="range"]:focus-visi
 .slider { gap: 10px; padding: 4px 12px; font-size: 13px; color: var(--dim); cursor: pointer; }
 .slider output { color: var(--text); font-family: var(--font-num); }
 .slider input { width: 96px; accent-color: var(--text); }
+.slider output { display: inline-block; min-width: 4.2em; }
+#aim span { font-family: var(--font-ui); }
 
 .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; flex: none; }
 .sw.torque { background: var(--torque); }
@@ -94,12 +96,18 @@ button:focus-visible, input:focus-visible + span, input[type="range"]:focus-visi
 }
 .cam-head .seg { display: flex; padding: 2px; gap: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--page); }
 .cam-head .seg span { font: 12px var(--font-ui); padding: 3px 8px; }
+.cam-head small { font-weight: 400; color: var(--dim); margin-left: 4px; font-variant-numeric: tabular-nums; }
 .cam-body { aspect-ratio: 4 / 3; }
+.cam-body.blank { background: var(--page); }
 .cam-body canvas { display: block; width: 100%; height: 100%; }
 .cam-foot {
   padding: 5px 10px; color: var(--dim); border-top: 1px solid var(--line);
-  font-variant-numeric: tabular-nums; min-height: 28px;
+  font-variant-numeric: tabular-nums; min-height: 46px;
 }
+.cam-key { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 2px; }
+.cam-key span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.cam-key .ln { display: inline-block; width: 16px; height: 0; border-top: 1px solid var(--text); opacity: 0.75; }
+.cam-key .ln.bold { border-top-width: 3px; opacity: 1; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* ---- labels floating over the 3D view ------------------------------------ */
@@ -155,6 +163,14 @@ button:focus-visible, input:focus-visible + span, input[type="range"]:focus-visi
 .cell .val { font: 13px var(--font-num); font-variant-numeric: tabular-nums; }
 .cell .scale { font: 10px var(--font-num); color: var(--dim); }
 .cell canvas { width: 100%; height: 34px; display: block; cursor: crosshair; touch-action: none; }
+.picks { width: 100%; border-collapse: collapse; font-size: 13px; }
+.picks th { text-align: left; font-weight: 400; font-size: 12px; color: var(--dim); padding: 0 8px 6px 0; border-bottom: 1px solid var(--line); }
+.picks td { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.picks .num { text-align: right; padding-right: 16px; }
+.picks td.num { font-family: var(--font-num); }
+.picks td.missed { color: var(--warning); }
+.picks tr.pending td { color: var(--dim); }
+.picks:has(tbody:empty) { display: none; }
 .foot { margin: 0; color: var(--dim); font-size: 12px; line-height: 1.5; max-width: 65ch; }
 
 /* ---- narrow screens: panel moves under the stage -------------------------- */
@@ -165,6 +181,9 @@ button:focus-visible, input:focus-visible + span, input[type="range"]:focus-visi
   .panel { flex: none; border-left: 0; border-top: 1px solid var(--line); overflow: visible; }
   .stage-head p { display: none; }
   .cam { top: auto; bottom: 10px; right: 10px; width: min(300px, 48%); }
+  .cam-head small { display: block; margin-left: 0; }
+  .cam-key { display: none; }
+  .cam-foot { min-height: 28px; }
 }
 @media (max-width: 420px) {
   .col-head, .joint-row { grid-template-columns: 78px 1fr 1fr; gap: 8px; }

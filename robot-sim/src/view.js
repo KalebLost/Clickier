@@ -1,15 +1,16 @@
-// 3D view: draws every shape in the physics model, plus the force and speed
+// 3D view: draws every shape in the physics model, the moving belt, the
+// gripper camera's (delayed) picture, plus the force and speed
 // overlays (arcs around turning joints, arrows on sliding ones, arrows at
 // box contact points) and the floating joint labels.
 
 import * as THREE from 'three';
 import { OrbitControls } from '../vendor/three/OrbitControls.js';
 
-import { TABLE_TOP, SOURCE_ROI } from './model.js';
 
 export const COLORS = { torque: '#e76624', speed: '#338ced', contact: '#00a888', vision: '#e9edf2' };
 const OVERLAY_LAYER = 1; // drawn in the main view only, never in the gripper camera's view
-const VISION_HZ = 6; // how often the camera picture's box outlines are refreshed
+const SHOTS = 8; // colour pictures kept while they wait out the camera delay
+const BELT_TILE = 0.2; // length of belt covered by one repeat of its surface pattern (m)
 
 const ARC_SWEEP = (300 * Math.PI) / 180; // arc length when a joint is at its limit
 const ARC_SEGMENTS = 60;
@@ -150,10 +151,10 @@ export class View {
     this.scene.fog = new THREE.Fog('#1d222b', 4, 9);
 
     this.camera = new THREE.PerspectiveCamera(40, 1, 0.05, 30);
-    this.camera.position.set(1.7, 1.75, 1.4);
+    this.camera.position.set(2.05, 1.25, 1.55);
     this.camera.layers.enable(OVERLAY_LAYER);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.target.set(0.18, 0.2, 0.42);
+    this.controls.target.set(0.3, -0.12, 0.4);
     this.controls.enableDamping = true;
     this.controls.minDistance = 0.6;
     this.controls.maxDistance = 5;
@@ -175,11 +176,11 @@ export class View {
   addLights() {
     this.scene.add(new THREE.HemisphereLight('#dfe8f5', '#2a2f38', 1.5));
     const sun = new THREE.DirectionalLight('#fff4e2', 2.4);
-    sun.position.set(2.2, 0.6, 3.2);
-    sun.target.position.set(0.2, 0.2, 0.4);
+    sun.position.set(2.2, 0.3, 3.2);
+    sun.target.position.set(0.2, -0.1, 0.4);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
-    Object.assign(sun.shadow.camera, { left: -1.4, right: 1.4, top: 1.4, bottom: -1.4, near: 0.5, far: 7 });
+    Object.assign(sun.shadow.camera, { left: -1.7, right: 1.7, top: 1.7, bottom: -1.7, near: 0.5, far: 7 });
     sun.shadow.bias = -0.0004;
     this.scene.add(sun, sun.target);
   }
@@ -214,7 +215,8 @@ export class View {
         roughness: isBox ? 0.9 : isFloor ? 0.95 : 0.55,
         metalness: isBox || isFloor ? 0 : 0.25,
       });
-      const mesh = new THREE.Mesh(geometry, material);
+      const isBelt = g === this.sim.beltGeom;
+      const mesh = new THREE.Mesh(geometry, isBelt ? this.beltMaterials(material, 2 * sy) : material);
       mesh.matrixAutoUpdate = false;
       mesh.castShadow = !isFloor;
       mesh.receiveShadow = true;
@@ -238,6 +240,27 @@ export class View {
     grid.position.z = 0.001;
     grid.userData.overlay = true;
     this.scene.add(grid);
+  }
+
+  /** The belt's top face gets a pattern of cross-lines that scrolls with the
+   *  belt, so its speed can be seen. Returns one material per box face. */
+  beltMaterials(plain, length) {
+    const c = document.createElement('canvas');
+    c.width = 64;
+    c.height = 128;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#25282e';
+    ctx.fillRect(0, 0, 64, 128);
+    ctx.fillStyle = '#474d58';
+    for (const y of [0, 64]) ctx.fillRect(0, y, 64, 5);
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(1, length / BELT_TILE);
+    tex.anisotropy = 8;
+    this.beltTexture = tex;
+    const top = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.85, metalness: 0 });
+    return [plain, plain, plain, plain, top, plain]; // +x, -x, +y, -y, +z, -z
   }
 
   addOverlays() {
@@ -291,8 +314,8 @@ export class View {
     const line = (opacity) => new THREE.LineBasicMaterial({
       color: COLORS.vision, transparent: true, opacity, depthTest: false,
     });
-    // Outline of what the camera can see, out to 35 cm.
-    const d = 0.35, x = d * cam.tanX, y = d * cam.tanY;
+    // Outline of what the camera can see, out to 45 cm.
+    const d = 0.45, x = d * cam.tanX, y = d * cam.tanY;
     const corners = [[-x, -y, -d], [x, -y, -d], [x, y, -d], [-x, y, -d]];
     const pts = [];
     corners.forEach((c, i) => pts.push(0, 0, 0, ...c, ...c, ...corners[(i + 1) % 4]));
@@ -305,8 +328,9 @@ export class View {
     this.frustum.renderOrder = 9;
     this.scene.add(this.frustum);
 
-    // Rectangles marking where the camera thinks the boxes are: one bright for
-    // the box being picked, fainter ones for the rest of the last scan.
+    // Rectangles on the belt: a bright one where the robot is aiming right now,
+    // fainter ones where the newest picture it has received showed boxes. The
+    // gap between a faint outline and the real box is the camera delay at work.
     const square = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(
       [-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0, -0.5, -0.5, 0, 0.5, 0.5, 0, 0.5, -0.5, 0, -0.5, 0.5, 0], 3));
     const outline = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(
@@ -328,8 +352,23 @@ export class View {
       canvas: document.getElementById('cam-overlay'),
       foot: document.getElementById('cam-foot'),
       depth: document.createElement('canvas'),
-      live: [], lastShot: -Infinity,
+      age: document.getElementById('cam-age'),
+      painted: null, // the picture currently shown in the depth view
     };
+    // Colour pictures. Each one is drawn at the instant the camera takes it and
+    // kept until the simulation delivers that picture to the robot, so the
+    // picture-in-picture shows exactly what the robot is working from, late.
+    this.shots = Array.from({ length: SHOTS }, () => ({
+      seq: -1, target: new THREE.WebGLRenderTarget(480, 360, { samples: 4 }),
+    }));
+    this.pip = {
+      scene: new THREE.Scene(),
+      camera: new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1),
+      quad: new THREE.Mesh(new THREE.PlaneGeometry(2, 2),
+        new THREE.MeshBasicMaterial({ depthTest: false, depthWrite: false, toneMapped: false })),
+    };
+    this.pip.scene.add(this.pip.quad);
+    this.sim.onCapture = (frame) => this.keepShot(frame);
     this.cam.depth.width = cam.width;
     this.cam.depth.height = cam.height;
     this.cam.depthImage = this.cam.depth.getContext('2d').createImageData(cam.width, cam.height);
@@ -349,9 +388,32 @@ export class View {
     return [[a, b], [-a, b], [-a, -b], [a, -b]].map(([u, v]) => [det.x + c * u - s * v, det.y + s * u + c * v, det.top]);
   }
 
+  poseEye({ pos, rot: R }) {
+    this.eye.matrix.set(
+      R[0], R[1], R[2], pos[0],
+      R[3], R[4], R[5], pos[1],
+      R[6], R[7], R[8], pos[2],
+      0, 0, 0, 1,
+    );
+    this.eye.updateMatrixWorld(true);
+  }
+
+  /** Called by the simulation at the instant the camera takes a picture:
+   *  draw the scene from the camera into an off-screen buffer and keep it. */
+  keepShot(frame) {
+    if (!this.show.camera) return;
+    this.syncGeoms();
+    this.poseEye(frame);
+    const shot = this.shots[frame.seq % SHOTS];
+    shot.seq = frame.seq;
+    this.renderer.setRenderTarget(shot.target);
+    this.renderer.render(this.scene, this.eye);
+    this.renderer.setRenderTarget(null);
+  }
+
   /** The gripper camera: its picture-in-picture view, the box outlines on it
    *  and the markers in the main view. Call after the main view is rendered. */
-  renderGripperCamera(now) {
+  renderGripperCamera() {
     const { sim, cam } = this;
     const on = this.show.camera;
     cam.root.hidden = !on;
@@ -360,52 +422,41 @@ export class View {
     for (const m of this.seenMarkers) m.visible = false;
     if (!on) return;
 
-    const eye = sim.camera;
-    eye.readPose();
-    const R = eye.rot, [px, py, pz] = eye.pos;
-    this.eye.matrix.set(
-      R[0], R[1], R[2], px,
-      R[3], R[4], R[5], py,
-      R[6], R[7], R[8], pz,
-      0, 0, 0, 1,
-    );
-    this.eye.updateMatrixWorld(true);
+    this.poseEye(sim.camera.readPose());
     this.frustum.matrix.copy(this.eye.matrix);
+    const frame = sim.lastFrame; // the newest picture the robot has been given
     if (sim.aim) this.placeMarker(this.aimMarker, sim.aim);
-    sim.seen.slice(0, this.seenMarkers.length).forEach((det, i) => this.placeMarker(this.seenMarkers[i], det));
+    (frame?.found ?? []).slice(0, this.seenMarkers.length).forEach((det, i) => this.placeMarker(this.seenMarkers[i], det));
 
-    // A few times a second, take a depth picture just for display: it feeds
-    // the depth view and the live outlines. (The robot's own measurements are
-    // taken separately, at the moments its routine decides to look.)
-    if (now - cam.lastShot > 1000 / VISION_HZ) {
-      cam.lastShot = now;
-      cam.live = eye.capture(Math.random).detect({ planeZ: TABLE_TOP, roi: SOURCE_ROI });
-      if (this.cameraMode === 'depth') this.paintDepth();
-    }
-
-    // Colour picture: draw the scene again from the gripper camera, into the
-    // rectangle of the main canvas that sits under the picture-in-picture frame.
-    const frame = cam.body.getBoundingClientRect();
+    const box = cam.body.getBoundingClientRect();
     const canvas = this.renderer.domElement.getBoundingClientRect();
-    const w = Math.round(frame.width), h = Math.round(frame.height);
-    if (this.cameraMode === 'colour' && w > 0 && h > 0) {
-      const x = Math.round(frame.left - canvas.left), y = Math.round(canvas.bottom - frame.bottom);
+    const w = Math.round(box.width), h = Math.round(box.height);
+    if (this.cameraMode === 'depth' && frame && cam.painted !== frame) {
+      cam.painted = frame;
+      this.paintDepth(frame.range);
+    }
+    // Colour picture: copy the kept picture into the rectangle of the main
+    // canvas that sits under the picture-in-picture frame.
+    const shot = frame && this.shots.find((s) => s.seq === frame.seq);
+    if (this.cameraMode === 'colour' && shot && w > 0 && h > 0) {
+      const x = Math.round(box.left - canvas.left), y = Math.round(canvas.bottom - box.bottom);
+      this.pip.quad.material.map = shot.target.texture;
       this.renderer.setScissorTest(true);
       this.renderer.setViewport(x, y, w, h);
       this.renderer.setScissor(x, y, w, h);
-      this.renderer.render(this.scene, this.eye);
+      this.renderer.render(this.pip.scene, this.pip.camera);
       this.renderer.setScissorTest(false);
       this.renderer.setViewport(0, 0, this.size.w, this.size.h);
     }
-    this.drawCameraOverlay(w, h);
-    this.pipRect = { left: frame.left - canvas.left - 8, bottom: cam.root.getBoundingClientRect().bottom - canvas.top + 8 };
+    cam.body.classList.toggle('blank', !(this.cameraMode === 'depth' ? frame : shot));
+    this.drawCameraOverlay(w, h, frame);
+    this.pipRect = { left: box.left - canvas.left - 8, bottom: cam.root.getBoundingClientRect().bottom - canvas.top + 8 };
   }
 
-  paintDepth() {
+  paintDepth(range) {
     const { cam } = this;
-    const { range, n } = this.sim.camera;
     const px = cam.depthImage.data;
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < range.length; i++) {
       const r = range[i];
       // Near is light, far is dark; pixels with nothing in range take the panel colour.
       const g = r < 0 ? null : 235 - 200 * Math.sqrt(Math.min(1, Math.max(0, (r - 0.08) / 1.0)));
@@ -417,7 +468,12 @@ export class View {
     cam.depth.getContext('2d').putImageData(cam.depthImage, 0, 0);
   }
 
-  drawCameraOverlay(w, h) {
+  /** Outlines over the camera picture. Everything is drawn where it would
+   *  appear in that (old) picture: thin outlines on the boxes as the picture
+   *  shows them, a bold one where the robot is aiming now. With prediction on,
+   *  the bold outline runs ahead of the pictured box by the distance the belt
+   *  has carried it since. */
+  drawCameraOverlay(w, h, frame) {
     const { sim, cam } = this;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const c = cam.canvas;
@@ -428,13 +484,20 @@ export class View {
     const ctx = c.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
+    const age = frame ? Math.max(0, sim.time - frame.time) : null;
+    const ageNote = frame ? `${(age * 1000).toFixed(0)} ms old` : 'no picture yet';
+    if (cam.age.textContent !== ageNote) cam.age.textContent = ageNote;
+    if (!frame) {
+      if (cam.foot.textContent) cam.foot.textContent = '';
+      return;
+    }
     if (this.cameraMode === 'depth') {
       ctx.imageSmoothingEnabled = false;
       ctx.drawImage(cam.depth, 0, 0, w, h);
     }
     const eye = sim.camera;
     const toScreen = (p) => {
-      const q = eye.project(p);
+      const q = eye.project(p, frame);
       return q && [(q[0] / eye.width) * w, (q[1] / eye.height) * h];
     };
     const trace = (det) => {
@@ -456,30 +519,28 @@ export class View {
       ctx.strokeStyle = `rgba(233, 237, 242, ${alpha})`;
       ctx.stroke();
     };
-    for (const det of cam.live) if (trace(det)) stroke(1, 0.6);
+    for (const det of frame.found) if (trace(det)) stroke(1, 0.7);
 
     const aim = sim.aim;
-    let note = cam.live.length === 1 ? '1 box in view' : `${cam.live.length} boxes in view`;
+    let note = frame.found.length === 1 ? '1 box in the picture' : `${frame.found.length} boxes in the picture`;
     if (aim) {
-      if (trace(aim)) stroke(2, 1);
-      // Cross at the estimated centre, with a bar along the direction the jaws close.
+      if (trace(aim)) stroke(2.5, 1);
+      // Cross at the aim point, with a bar along the direction the jaws close.
       const centre = toScreen([aim.x, aim.y, aim.top]);
       const jaw = [Math.cos(aim.gripYaw), Math.sin(aim.gripYaw)];
       const ends = [-1, 1].map((k) => toScreen([aim.x + k * 0.03 * jaw[0], aim.y + k * 0.03 * jaw[1], aim.top]));
-      if (centre && ends[0] && ends[1]) {
+      if (centre && ends[0] && ends[1] && Math.abs(centre[0] - w / 2) < w && Math.abs(centre[1] - h / 2) < h) {
         ctx.beginPath();
         ctx.moveTo(...ends[0]);
         ctx.lineTo(...ends[1]);
-        stroke(2, 1);
+        stroke(2.5, 1);
         ctx.beginPath();
         ctx.arc(centre[0], centre[1], 3.5, 0, 2 * Math.PI);
         ctx.fillStyle = 'rgba(233, 237, 242, 1)';
         ctx.fill();
       }
-      const mm = (v) => (v * 1000).toFixed(0);
       const err = this.estimateError(aim);
-      note = `Target ${mm(aim.length)} × ${mm(aim.width)} × ${mm(aim.height)} mm`
-        + (err ? ` · off by ${(err.dist * 1000).toFixed(1)} mm, ${err.angle.toFixed(1)}°` : '');
+      note = err ? `Aim is ${(err.dist * 1000).toFixed(err.dist < 0.01 ? 1 : 0)} mm from the box's true centre` : 'Aiming';
     }
     if (cam.foot.textContent !== note) cam.foot.textContent = note;
   }
@@ -487,16 +548,7 @@ export class View {
   /** How far an estimate is from the nearest box's true pose. Only the display
    *  knows the truth; the robot's controller never sees it. */
   estimateError(det) {
-    let best = null;
-    for (const b of this.sim.boxes) {
-      const p = this.sim.boxPose(b);
-      const dist = Math.hypot(p.pos[0] - det.x, p.pos[1] - det.y);
-      if (!best || dist < best.dist) best = { dist, p };
-    }
-    if (!best || best.dist > 0.08) return null;
-    const quarter = Math.PI / 2;
-    const d = det.gripYaw - best.p.gripYaw;
-    return { dist: best.dist, angle: (Math.abs(d - quarter * Math.round(d / quarter)) * 180) / Math.PI };
+    return this.sim.nearestBox([det.x, det.y], 0.3);
   }
 
   resize() {
@@ -513,10 +565,9 @@ export class View {
     for (const l of this.labels) l.el.classList.toggle('hot', l.joint.name === name);
   }
 
-  /** Redraw from the simulation's current state. */
-  render(format) {
-    const { data, model } = this.sim;
-    const { geom_xpos: gp, geom_xmat: gm, xanchor, xaxis, xmat, qvel, qfrc_actuator: tau } = data;
+  /** Move every drawn shape to where the physics has it. */
+  syncGeoms() {
+    const { geom_xpos: gp, geom_xmat: gm } = this.sim.data;
     for (const { id, mesh } of this.geoms) {
       const p = 3 * id, m = 9 * id;
       mesh.matrix.set(
@@ -526,6 +577,15 @@ export class View {
         0, 0, 0, 1,
       );
     }
+    const turns = this.sim.beltTravel / BELT_TILE;
+    this.beltTexture.offset.y = -(turns - Math.floor(turns));
+  }
+
+  /** Redraw from the simulation's current state. */
+  render(format) {
+    const { data, model } = this.sim;
+    const { xanchor, xaxis, xmat, qvel, qfrc_actuator: tau } = data;
+    this.syncGeoms();
 
     const origin = new THREE.Vector3(), axis = new THREE.Vector3();
     const u = new THREE.Vector3(), v = new THREE.Vector3();
@@ -583,7 +643,7 @@ export class View {
 
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
-    this.renderGripperCamera(performance.now());
+    this.renderGripperCamera();
     this.updateLabels(anchors, format);
   }
 
@@ -610,7 +670,7 @@ export class View {
       const pip = this.show.camera ? this.pipRect : null;
       // Keep clear of the camera picture (top right) and the title (top left).
       if (pip && lx + lw > pip.left && y + dy < pip.bottom) lx = Math.max(6, pip.left - lw);
-      const top = lx < 480 ? 64 : 6;
+      const top = lx < 480 ? 88 : 6;
       placed.push({ l, x, y, lx, ly: Math.max(top, y + dy), lw, lh });
     }
     // Where labels would overlap, slide the lower one down until they clear.

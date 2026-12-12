@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Pick-and-place robot cell</title>
-  <meta name="claude:search" content="A physics simulation of a six-axis robot arm with a parallel gripper picking up cardboard boxes and stacking them, running on the MuJoCo engine in the browser. Every joint shows its motor torque and speed live, as arcs and arrows in the 3D view and as numbers with strip charts in a side panel. A depth camera on the gripper finds the boxes, and a picture-in-picture shows its view with the detected outlines. You can pause, step, change speed, make the boxes heavier and orbit the camera. Also called a robot arm simulator or pick and place demo.">
+  <title>Belt-picking robot cell</title>
+  <meta name="claude:search" content="A physics simulation of a six-axis robot arm with a parallel gripper taking cardboard boxes off a moving conveyor belt and stacking them, running on the MuJoCo engine in the browser. A depth camera on the gripper finds the boxes, but its pictures arrive late; a tracker (a constant-velocity Kalman filter) estimates the belt speed and predicts where each box is now, and you can switch that prediction off to see the robot miss. Belt speed and camera delay are adjustable, a picture-in-picture shows the delayed camera view, and a log lists every grasp attempt with its aim error. Every joint shows its motor torque and speed live. Also called a conveyor tracking demo, visual servoing with latency, or robot arm simulator.">
   <link rel="stylesheet" href="style.css">
   <script type="importmap">
     { "imports": { "three": "./vendor/three/three.module.js" } }
@@ -15,12 +15,12 @@
     <section class="stage" aria-label="3D view of the robot cell">
       <div class="viewport" id="viewport">
         <header class="stage-head">
-          <h1>Pick-and-place cell</h1>
-          <p>A six-axis arm finds six cartons with its gripper camera and stacks them. Drag to orbit, scroll to zoom.</p>
+          <h1>Belt-picking cell</h1>
+          <p>A six-axis arm takes cartons off a moving belt and stacks them. Its camera's pictures arrive late, so it predicts where each carton has got to. Drag to orbit, scroll to zoom.</p>
         </header>
         <div class="cam" id="cam" hidden>
           <div class="cam-head">
-            <span>Gripper camera</span>
+            <span>Gripper camera <small id="cam-age"></small></span>
             <fieldset class="seg" id="cam-mode">
               <legend class="sr-only">Picture</legend>
               <label><input type="radio" name="cam-mode" id="cam-colour" value="colour" checked><span>Colour</span></label>
@@ -28,7 +28,10 @@
             </fieldset>
           </div>
           <div class="cam-body" id="cam-body"><canvas id="cam-overlay"></canvas></div>
-          <div class="cam-foot" id="cam-foot"></div>
+          <div class="cam-foot">
+            <div id="cam-foot"></div>
+            <div class="cam-key"><span><i class="ln"></i>box in the picture</span><span><i class="ln bold"></i>robot's aim now</span></div>
+          </div>
         </div>
         <div class="loading" id="loading">Starting the physics engine…</div>
       </div>
@@ -39,8 +42,21 @@
           <button type="button" id="btn-step" disabled>Step 20 ms</button>
           <button type="button" id="btn-reset">Reset</button>
         </div>
+        <label class="group slider" for="belt">
+          <span>Belt speed <output id="belt-out" for="belt">0.15 m/s</output></span>
+          <input type="range" id="belt" min="0.05" max="0.3" step="0.01" value="0.15">
+        </label>
+        <label class="group slider" for="delay">
+          <span>Picture delay <output id="delay-out" for="delay">150 ms</output></span>
+          <input type="range" id="delay" min="0" max="500" step="25" value="150">
+        </label>
+        <fieldset class="group seg" id="aim">
+          <legend>Robot aims at</legend>
+          <label><input type="radio" name="aim" id="aim-predict" value="predict" checked><span>Predicted position</span></label>
+          <label><input type="radio" name="aim" id="aim-picture" value="picture"><span>Last picture</span></label>
+        </fieldset>
         <fieldset class="group seg" id="speed">
-          <legend>Speed</legend>
+          <legend>Playback</legend>
           <label><input type="radio" name="speed" id="speed-025" value="0.25"><span>¼×</span></label>
           <label><input type="radio" name="speed" id="speed-05" value="0.5"><span>½×</span></label>
           <label><input type="radio" name="speed" id="speed-1" value="1" checked><span>1×</span></label>
@@ -63,11 +79,28 @@
     <aside class="panel" aria-label="Telemetry">
       <div class="tiles">
         <div class="tile wide"><span class="k">Robot is</span><span class="v" id="tile-phase">Starting</span></div>
+        <div class="tile"><span class="k">Belt speed, as the camera measures it</span><span class="v" id="tile-belt">–</span><span class="note" id="tile-belt-set"></span></div>
         <div class="tile"><span class="k">Payload</span><span class="v" id="tile-payload">None</span></div>
         <div class="tile"><span class="k">Grip force</span><span class="v" id="tile-grip">0 N</span></div>
-        <div class="tile"><span class="k">Arm power</span><span class="v" id="tile-power">0 W</span></div>
         <div class="tile"><span class="k">Sim clock</span><span class="v" id="tile-clock">0.0 s</span><span class="note" id="tile-rate"></span></div>
       </div>
+
+      <div class="panel-head">
+        <h2>Grasp attempts</h2>
+        <span id="pick-tally" class="hover-note">None yet</span>
+      </div>
+      <table class="picks">
+        <thead>
+          <tr><th>Belt</th><th>Delay</th><th>Aimed at</th><th class="num">Aim error</th><th>Result</th></tr>
+        </thead>
+        <tbody id="picks"></tbody>
+      </table>
+      <p class="foot" id="picks-note">
+        Aim error is how far the gripper was from the box's true centre when
+        the jaws closed. Change the belt speed or the picture delay, then
+        switch the robot to aiming at the last picture to see what prediction
+        is worth.
+      </p>
 
       <div class="panel-head">
         <h2>Joint telemetry</h2>
@@ -84,8 +117,9 @@
         sweep means the motor's torque limit (150 N·m for J1 to J3, 28 N·m for
         J4 to J6) or the top of the speed scale. The arrowhead shows direction.
         Green arrows are the contact forces on the boxes. Point at a chart to
-        read past values. The robot finds the boxes only through the depth
-        camera on its gripper; white outlines show where it thinks they are.
+        read past values. On the belt, thin white outlines mark where the
+        newest picture showed the boxes and the bold one marks where the robot
+        is aiming.
       </p>
     </aside>
   </main>
