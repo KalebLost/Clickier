@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Pick-and-place robot cell</title>
-  <meta name="claude:search" content="A physics simulation of a six-axis robot arm with a parallel gripper picking up cardboard boxes and stacking them, running on the MuJoCo engine in the browser. Every joint shows its motor torque and speed live, as arcs and arrows in the 3D view and as numbers with strip charts in a side panel. You can pause, step, change speed, make the boxes heavier and orbit the camera. Also called a robot arm simulator or pick and place demo.">
+  <meta name="claude:search" content="A physics simulation of a six-axis robot arm with a parallel gripper picking up cardboard boxes and stacking them, running on the MuJoCo engine in the browser. Every joint shows its motor torque and speed live, as arcs and arrows in the 3D view and as numbers with strip charts in a side panel. A depth camera on the gripper finds the boxes, and a picture-in-picture shows its view with the detected outlines. You can pause, step, change speed, make the boxes heavier and orbit the camera. Also called a robot arm simulator or pick and place demo.">
   <link rel="stylesheet" href="style.css">
   <script type="importmap">
     { "imports": { "three": "./vendor/three/three.module.js" } }
@@ -16,8 +16,20 @@
       <div class="viewport" id="viewport">
         <header class="stage-head">
           <h1>Pick-and-place cell</h1>
-          <p>Six-axis arm, parallel gripper, six cartons. Drag to orbit, scroll to zoom.</p>
+          <p>A six-axis arm finds six cartons with its gripper camera and stacks them. Drag to orbit, scroll to zoom.</p>
         </header>
+        <div class="cam" id="cam" hidden>
+          <div class="cam-head">
+            <span>Gripper camera</span>
+            <fieldset class="seg" id="cam-mode">
+              <legend class="sr-only">Picture</legend>
+              <label><input type="radio" name="cam-mode" id="cam-colour" value="colour" checked><span>Colour</span></label>
+              <label><input type="radio" name="cam-mode" id="cam-depth" value="depth"><span>Depth</span></label>
+            </fieldset>
+          </div>
+          <div class="cam-body" id="cam-body"><canvas id="cam-overlay"></canvas></div>
+          <div class="cam-foot" id="cam-foot"></div>
+        </div>
         <div class="loading" id="loading">Starting the physics engine…</div>
       </div>
 
@@ -43,6 +55,7 @@
           <label><input type="checkbox" id="show-speed" checked><span><i class="sw speed"></i>Speed</span></label>
           <label><input type="checkbox" id="show-contact" checked><span><i class="sw contact"></i>Contact forces</span></label>
           <label><input type="checkbox" id="show-labels" checked><span>Labels</span></label>
+          <label><input type="checkbox" id="show-camera" checked><span>Camera</span></label>
         </div>
       </div>
     </section>
@@ -71,7 +84,8 @@
         sweep means the motor's torque limit (150 N·m for J1 to J3, 28 N·m for
         J4 to J6) or the top of the speed scale. The arrowhead shows direction.
         Green arrows are the contact forces on the boxes. Point at a chart to
-        read past values.
+        read past values. The robot finds the boxes only through the depth
+        camera on its gripper; white outlines show where it thinks they are.
       </p>
     </aside>
   </main>

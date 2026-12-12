@@ -5,7 +5,11 @@
 import * as THREE from 'three';
 import { OrbitControls } from '../vendor/three/OrbitControls.js';
 
-export const COLORS = { torque: '#e76624', speed: '#338ced', contact: '#00a888' };
+import { TABLE_TOP, SOURCE_ROI } from './model.js';
+
+export const COLORS = { torque: '#e76624', speed: '#338ced', contact: '#00a888', vision: '#e9edf2' };
+const OVERLAY_LAYER = 1; // drawn in the main view only, never in the gripper camera's view
+const VISION_HZ = 6; // how often the camera picture's box outlines are refreshed
 
 const ARC_SWEEP = (300 * Math.PI) / 180; // arc length when a joint is at its limit
 const ARC_SEGMENTS = 60;
@@ -61,6 +65,7 @@ class JointArc {
   constructor(radius, color) {
     this.radius = radius;
     this.group = new THREE.Group();
+    this.group.userData.overlay = true;
     this.group.matrixAutoUpdate = false;
     this.group.renderOrder = 10;
     const mat = overlayMaterial(color);
@@ -97,6 +102,7 @@ class Arrow {
   constructor(color, thickness = 0.004) {
     const mat = overlayMaterial(color);
     this.group = new THREE.Group();
+    this.group.userData.overlay = true;
     this.shaft = new THREE.Mesh(new THREE.CylinderGeometry(thickness, thickness, 1, 10), mat);
     this.head = new THREE.Mesh(new THREE.ConeGeometry(thickness * 2.6, thickness * 6, 12), mat);
     this.shaft.renderOrder = this.head.renderOrder = 10;
@@ -130,7 +136,8 @@ export class View {
     THREE.Object3D.DEFAULT_UP.set(0, 0, 1); // MuJoCo's world is z-up
     this.sim = sim;
     this.container = container;
-    this.show = { torque: true, speed: true, contact: true, labels: true };
+    this.show = { torque: true, speed: true, contact: true, labels: true, camera: true };
+    this.cameraMode = 'colour'; // or 'depth'
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -144,6 +151,7 @@ export class View {
 
     this.camera = new THREE.PerspectiveCamera(40, 1, 0.05, 30);
     this.camera.position.set(1.7, 1.75, 1.4);
+    this.camera.layers.enable(OVERLAY_LAYER);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.target.set(0.18, 0.2, 0.42);
     this.controls.enableDamping = true;
@@ -156,6 +164,9 @@ export class View {
     this.addGeoms();
     this.addOverlays();
     this.addLabels();
+    this.addGripperCamera();
+    // Overlays live on their own layer so the gripper camera does not see them.
+    this.scene.traverse((o) => { if (o.userData.overlay) o.traverse((c) => c.layers.set(OVERLAY_LAYER)); });
 
     new ResizeObserver(() => this.resize()).observe(container);
     this.resize();
@@ -225,6 +236,7 @@ export class View {
     const grid = new THREE.GridHelper(12, 48, '#39414e', '#2b313b');
     grid.rotation.x = Math.PI / 2;
     grid.position.z = 0.001;
+    grid.userData.overlay = true;
     this.scene.add(grid);
   }
 
@@ -268,6 +280,223 @@ export class View {
       return { joint: j, el, line, t: el.querySelector('.t'), s: el.querySelector('.s') };
     });
     this.container.append(this.labelLayer);
+  }
+
+  addGripperCamera() {
+    const cam = this.sim.camera;
+    const fovy = this.sim.model.cam_fovy[cam.id];
+    this.eye = new THREE.PerspectiveCamera(fovy, cam.width / cam.height, 0.03, 12); // near plane skips its own lens
+    this.eye.matrixAutoUpdate = false;
+
+    const line = (opacity) => new THREE.LineBasicMaterial({
+      color: COLORS.vision, transparent: true, opacity, depthTest: false,
+    });
+    // Outline of what the camera can see, out to 35 cm.
+    const d = 0.35, x = d * cam.tanX, y = d * cam.tanY;
+    const corners = [[-x, -y, -d], [x, -y, -d], [x, y, -d], [-x, y, -d]];
+    const pts = [];
+    corners.forEach((c, i) => pts.push(0, 0, 0, ...c, ...c, ...corners[(i + 1) % 4]));
+    this.frustum = new THREE.LineSegments(
+      new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pts, 3)),
+      line(0.3),
+    );
+    this.frustum.matrixAutoUpdate = false;
+    this.frustum.userData.overlay = true;
+    this.frustum.renderOrder = 9;
+    this.scene.add(this.frustum);
+
+    // Rectangles marking where the camera thinks the boxes are: one bright for
+    // the box being picked, fainter ones for the rest of the last scan.
+    const square = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(
+      [-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0, -0.5, -0.5, 0, 0.5, 0.5, 0, 0.5, -0.5, 0, -0.5, 0.5, 0], 3));
+    const outline = new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(
+      [-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0], 3));
+    const marker = (geometry, opacity) => {
+      const m = geometry === square ? new THREE.Line(geometry, line(opacity)) : new THREE.LineLoop(geometry, line(opacity));
+      m.userData.overlay = true;
+      m.renderOrder = 9;
+      m.visible = false;
+      this.scene.add(m);
+      return m;
+    };
+    this.aimMarker = marker(square, 0.95);
+    this.seenMarkers = Array.from({ length: 8 }, () => marker(outline, 0.45));
+
+    this.cam = {
+      root: document.getElementById('cam'),
+      body: document.getElementById('cam-body'),
+      canvas: document.getElementById('cam-overlay'),
+      foot: document.getElementById('cam-foot'),
+      depth: document.createElement('canvas'),
+      live: [], lastShot: -Infinity,
+    };
+    this.cam.depth.width = cam.width;
+    this.cam.depth.height = cam.height;
+    this.cam.depthImage = this.cam.depth.getContext('2d').createImageData(cam.width, cam.height);
+  }
+
+  placeMarker(marker, det) {
+    marker.visible = true;
+    marker.position.set(det.x, det.y, det.top + 0.002);
+    marker.rotation.set(0, 0, det.yaw);
+    marker.scale.set(det.length, det.width, 1);
+  }
+
+  /** Corners of a detected box's top face, in world coordinates. */
+  static corners(det) {
+    const c = Math.cos(det.yaw), s = Math.sin(det.yaw);
+    const a = det.length / 2, b = det.width / 2;
+    return [[a, b], [-a, b], [-a, -b], [a, -b]].map(([u, v]) => [det.x + c * u - s * v, det.y + s * u + c * v, det.top]);
+  }
+
+  /** The gripper camera: its picture-in-picture view, the box outlines on it
+   *  and the markers in the main view. Call after the main view is rendered. */
+  renderGripperCamera(now) {
+    const { sim, cam } = this;
+    const on = this.show.camera;
+    cam.root.hidden = !on;
+    this.frustum.visible = on;
+    this.aimMarker.visible = false;
+    for (const m of this.seenMarkers) m.visible = false;
+    if (!on) return;
+
+    const eye = sim.camera;
+    eye.readPose();
+    const R = eye.rot, [px, py, pz] = eye.pos;
+    this.eye.matrix.set(
+      R[0], R[1], R[2], px,
+      R[3], R[4], R[5], py,
+      R[6], R[7], R[8], pz,
+      0, 0, 0, 1,
+    );
+    this.eye.updateMatrixWorld(true);
+    this.frustum.matrix.copy(this.eye.matrix);
+    if (sim.aim) this.placeMarker(this.aimMarker, sim.aim);
+    sim.seen.slice(0, this.seenMarkers.length).forEach((det, i) => this.placeMarker(this.seenMarkers[i], det));
+
+    // A few times a second, take a depth picture just for display: it feeds
+    // the depth view and the live outlines. (The robot's own measurements are
+    // taken separately, at the moments its routine decides to look.)
+    if (now - cam.lastShot > 1000 / VISION_HZ) {
+      cam.lastShot = now;
+      cam.live = eye.capture(Math.random).detect({ planeZ: TABLE_TOP, roi: SOURCE_ROI });
+      if (this.cameraMode === 'depth') this.paintDepth();
+    }
+
+    // Colour picture: draw the scene again from the gripper camera, into the
+    // rectangle of the main canvas that sits under the picture-in-picture frame.
+    const frame = cam.body.getBoundingClientRect();
+    const canvas = this.renderer.domElement.getBoundingClientRect();
+    const w = Math.round(frame.width), h = Math.round(frame.height);
+    if (this.cameraMode === 'colour' && w > 0 && h > 0) {
+      const x = Math.round(frame.left - canvas.left), y = Math.round(canvas.bottom - frame.bottom);
+      this.renderer.setScissorTest(true);
+      this.renderer.setViewport(x, y, w, h);
+      this.renderer.setScissor(x, y, w, h);
+      this.renderer.render(this.scene, this.eye);
+      this.renderer.setScissorTest(false);
+      this.renderer.setViewport(0, 0, this.size.w, this.size.h);
+    }
+    this.drawCameraOverlay(w, h);
+    this.pipRect = { left: frame.left - canvas.left - 8, bottom: cam.root.getBoundingClientRect().bottom - canvas.top + 8 };
+  }
+
+  paintDepth() {
+    const { cam } = this;
+    const { range, n } = this.sim.camera;
+    const px = cam.depthImage.data;
+    for (let i = 0; i < n; i++) {
+      const r = range[i];
+      // Near is light, far is dark; pixels with nothing in range take the panel colour.
+      const g = r < 0 ? null : 235 - 200 * Math.sqrt(Math.min(1, Math.max(0, (r - 0.08) / 1.0)));
+      px[4 * i] = g ?? 22;
+      px[4 * i + 1] = g ?? 26;
+      px[4 * i + 2] = g ?? 33;
+      px[4 * i + 3] = 255;
+    }
+    cam.depth.getContext('2d').putImageData(cam.depthImage, 0, 0);
+  }
+
+  drawCameraOverlay(w, h) {
+    const { sim, cam } = this;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const c = cam.canvas;
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+      c.width = Math.round(w * dpr);
+      c.height = Math.round(h * dpr);
+    }
+    const ctx = c.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    if (this.cameraMode === 'depth') {
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(cam.depth, 0, 0, w, h);
+    }
+    const eye = sim.camera;
+    const toScreen = (p) => {
+      const q = eye.project(p);
+      return q && [(q[0] / eye.width) * w, (q[1] / eye.height) * h];
+    };
+    const trace = (det) => {
+      const pts = View.corners(det).map(toScreen);
+      // Skip outlines that are behind the camera or so close they smear across the picture.
+      if (pts.some((p) => !p || p[0] < -w / 2 || p[0] > 1.5 * w || p[1] < -h / 2 || p[1] > 1.5 * h)) return false;
+      ctx.beginPath();
+      pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      ctx.closePath();
+      return true;
+    };
+    // Dark under-stroke first so the outlines read on both light and dark pixels.
+    const stroke = (width, alpha) => {
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = width + 2;
+      ctx.strokeStyle = `rgba(15, 18, 23, ${alpha * 0.7})`;
+      ctx.stroke();
+      ctx.lineWidth = width;
+      ctx.strokeStyle = `rgba(233, 237, 242, ${alpha})`;
+      ctx.stroke();
+    };
+    for (const det of cam.live) if (trace(det)) stroke(1, 0.6);
+
+    const aim = sim.aim;
+    let note = cam.live.length === 1 ? '1 box in view' : `${cam.live.length} boxes in view`;
+    if (aim) {
+      if (trace(aim)) stroke(2, 1);
+      // Cross at the estimated centre, with a bar along the direction the jaws close.
+      const centre = toScreen([aim.x, aim.y, aim.top]);
+      const jaw = [Math.cos(aim.gripYaw), Math.sin(aim.gripYaw)];
+      const ends = [-1, 1].map((k) => toScreen([aim.x + k * 0.03 * jaw[0], aim.y + k * 0.03 * jaw[1], aim.top]));
+      if (centre && ends[0] && ends[1]) {
+        ctx.beginPath();
+        ctx.moveTo(...ends[0]);
+        ctx.lineTo(...ends[1]);
+        stroke(2, 1);
+        ctx.beginPath();
+        ctx.arc(centre[0], centre[1], 3.5, 0, 2 * Math.PI);
+        ctx.fillStyle = 'rgba(233, 237, 242, 1)';
+        ctx.fill();
+      }
+      const mm = (v) => (v * 1000).toFixed(0);
+      const err = this.estimateError(aim);
+      note = `Target ${mm(aim.length)} × ${mm(aim.width)} × ${mm(aim.height)} mm`
+        + (err ? ` · off by ${(err.dist * 1000).toFixed(1)} mm, ${err.angle.toFixed(1)}°` : '');
+    }
+    if (cam.foot.textContent !== note) cam.foot.textContent = note;
+  }
+
+  /** How far an estimate is from the nearest box's true pose. Only the display
+   *  knows the truth; the robot's controller never sees it. */
+  estimateError(det) {
+    let best = null;
+    for (const b of this.sim.boxes) {
+      const p = this.sim.boxPose(b);
+      const dist = Math.hypot(p.pos[0] - det.x, p.pos[1] - det.y);
+      if (!best || dist < best.dist) best = { dist, p };
+    }
+    if (!best || best.dist > 0.08) return null;
+    const quarter = Math.PI / 2;
+    const d = det.gripYaw - best.p.gripYaw;
+    return { dist: best.dist, angle: (Math.abs(d - quarter * Math.round(d / quarter)) * 180) / Math.PI };
   }
 
   resize() {
@@ -354,6 +583,7 @@ export class View {
 
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
+    this.renderGripperCamera(performance.now());
     this.updateLabels(anchors, format);
   }
 
@@ -376,8 +606,11 @@ export class View {
       const x = (p.x * 0.5 + 0.5) * w, y = (-p.y * 0.5 + 0.5) * h;
       const [dx, dy] = LABEL_OFFSET[l.joint.name];
       const lw = l.el.offsetWidth, lh = l.el.offsetHeight;
-      const lx = Math.min(w - lw - 6, Math.max(6, x + dx));
-      const top = lx < 480 ? 64 : 6; // stay clear of the title
+      let lx = Math.min(w - lw - 6, Math.max(6, x + dx));
+      const pip = this.show.camera ? this.pipRect : null;
+      // Keep clear of the camera picture (top right) and the title (top left).
+      if (pip && lx + lw > pip.left && y + dy < pip.bottom) lx = Math.max(6, pip.left - lw);
+      const top = lx < 480 ? 64 : 6;
       placed.push({ l, x, y, lx, ly: Math.max(top, y + dy), lw, lh });
     }
     // Where labels would overlap, slide the lower one down until they clear.

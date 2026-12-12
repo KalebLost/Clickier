@@ -39,7 +39,7 @@ async function start() {
     $('btn-step').disabled = !p;
   };
   $('btn-pause').addEventListener('click', () => setPaused(!paused));
-  $('btn-step').addEventListener('click', () => advance(10));
+  $('btn-step').addEventListener('click', () => advance(Math.round(0.02 / sim.dt)));
   $('btn-reset').addEventListener('click', () => {
     sim.reset();
     panel.clear();
@@ -51,7 +51,11 @@ async function start() {
     $('mass-out').textContent = `×${k}`;
     sim.setMassScale(k);
   });
-  for (const key of ['torque', 'speed', 'contact', 'labels']) {
+  $('cam-mode').addEventListener('change', (e) => {
+    view.cameraMode = e.target.value;
+    view.cam.lastShot = -Infinity; // refresh the picture straight away
+  });
+  for (const key of ['torque', 'speed', 'contact', 'labels', 'camera']) {
     $(`show-${key}`).addEventListener('change', (e) => { view.show[key] = e.target.checked; });
   }
   window.addEventListener('keydown', (e) => {
@@ -67,7 +71,7 @@ async function start() {
     last = now;
     if (!paused) {
       owed += wall * speed;
-      const steps = Math.min(Math.floor(owed / sim.dt), 150);
+      const steps = Math.min(Math.floor(owed / sim.dt), 200);
       advance(steps);
       owed -= steps * sim.dt;
       if (owed > 0.1) owed = 0; // machine cannot keep up: slow down rather than spiral

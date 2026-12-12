@@ -23,6 +23,18 @@ export const FINGER_JOINTS = [
 
 export const FINGER_MAX = 0.06; // how far each finger opens from the centre line
 
+export const TCP_Z = 0.109; // tool point (between the fingertips), along the flange's z
+
+// Depth camera on the gripper. It sits on a bracket beside the palm and is
+// tilted inward so that it looks at the spot just below the fingertips.
+export const CAMERA = {
+  name: 'wrist_cam',
+  pos: [0, 0.085, 0.045], // in the tool flange's frame (z points out of the tool)
+  tilt: (25 * Math.PI) / 180, // toward the tool axis
+  fovy: 58, // vertical field of view, degrees
+  width: 160, height: 120, // depth image size in pixels
+};
+
 // Boxes: half-sizes in metres, mass in kg. Listed largest first so that the
 // big ones end up at the bottom of the stack.
 export const BOXES = [
@@ -45,6 +57,9 @@ export const PLACE_SLOTS = [
 ];
 export const PLACE_GRIP_YAW = Math.PI / 2; // fingers close along world y there
 
+// The part of the world the camera searches for boxes: the source table top.
+export const SOURCE_ROI = [0.325, 0.715, -0.335, 0.335]; // xMin, xMax, yMin, yMax
+
 function rgba(hex, a = 1) {
   const n = parseInt(hex.slice(1), 16);
   const c = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((v) => (v / 255).toFixed(3));
@@ -56,6 +71,9 @@ export function buildModelXml() {
     `<joint name="${j.name}" class="arm" axis="${axis}" range="${range}" actuatorfrcrange="${-j.limit} ${j.limit}"/>`;
   const [j1, j2, j3, j4, j5, j6] = ARM_JOINTS;
   const [f1, f2] = FINGER_JOINTS;
+  const look = [0, -Math.sin(CAMERA.tilt), Math.cos(CAMERA.tilt)]; // viewing direction
+  const cam = CAMERA.pos.join(' ');
+  const lens = CAMERA.pos.map((v, i) => v + 0.014 * look[i]).join(' ');
 
   const boxes = BOXES.map((b, i) => {
     const [cx, cy] = SPAWN_CELLS[i];
@@ -77,9 +95,10 @@ export function buildModelXml() {
   return `
 <mujoco model="pick_and_place">
   <compiler angle="radian" autolimits="true"/>
-  <!-- implicitfast keeps the stiff joint servos stable; the elliptic friction
-       cone with a high impratio stops gripped boxes creeping out of the jaws. -->
-  <option timestep="0.002" integrator="implicitfast" cone="elliptic" impratio="10"/>
+  <!-- 1 ms steps: firm finger contacts chatter at 2 ms. implicitfast keeps
+       the stiff joint servos stable; the elliptic friction cone with a high
+       impratio stops gripped boxes creeping out of the jaws. -->
+  <option timestep="0.001" integrator="implicitfast" cone="elliptic" impratio="10"/>
 
   <default>
     <geom friction="0.8 0.005 0.0001"/>
@@ -92,8 +111,15 @@ export function buildModelXml() {
     </default>
     <default class="finger">
       <joint type="slide" armature="0.02" damping="300" range="0 ${FINGER_MAX}"/>
-      <geom contype="0" conaffinity="1" type="box" friction="2.0 0.02 0.0001" condim="4"
-            solref="0.004 1" rgba="0.16 0.17 0.2 1"/>
+      <!-- Firm, high-priority contact on the finger pads (the values DeepMind's
+           own gripper models use). With softer contacts a gripped box creeps
+           along the pads as the arm swings. Group 3 lets the camera ignore
+           the robot's own fingers. -->
+      <geom group="3" contype="0" conaffinity="1" type="box" friction="2.0 0.02 0.0001" condim="4"
+            priority="1" solref="0.004 1" solimp="0.95 0.99 0.001" rgba="0.16 0.17 0.2 1"/>
+    </default>
+    <default class="camera">
+      <geom contype="0" conaffinity="0" rgba="0.1 0.11 0.13 1"/>
     </default>
     <default class="box">
       <geom condim="4" friction="0.9 0.01 0.0001"/>
@@ -136,7 +162,12 @@ export function buildModelXml() {
                   ${armJoint(j6, '0 0 1', '-6.0 6.0')}
                   <geom class="housing" size="0.04 0.012" pos="0 0 0.012" mass="0.25"/>
                   <geom name="palm" class="arm" type="box" size="0.082 0.024 0.02" pos="0 0 0.044" mass="0.5" rgba="0.25 0.28 0.33 1"/>
-                  <site name="tcp" pos="0 0 0.109" size="0.004" rgba="0 0 0 0"/>
+                  <site name="tcp" pos="0 0 ${TCP_Z}" size="0.004" rgba="0 0 0 0"/>
+                  <geom class="camera" type="box" size="0.011 0.026 0.005" pos="0 0.05 0.03" mass="0.02"/>
+                  <geom class="camera" type="box" size="0.03 0.012 0.013" pos="${cam}" euler="${-CAMERA.tilt} 0 0" mass="0.06"/>
+                  <geom class="camera" type="cylinder" size="0.0085 0.004" pos="${lens}" euler="${-CAMERA.tilt} 0 0" rgba="0.35 0.5 0.7 1" mass="0.005"/>
+                  <camera name="${CAMERA.name}" pos="${cam}" fovy="${CAMERA.fovy}"
+                          xyaxes="-1 0 0 0 ${Math.cos(CAMERA.tilt)} ${Math.sin(CAMERA.tilt)}"/>
                   <body name="finger1" pos="0 0 0.064" gravcomp="1">
                     <joint name="${f1.name}" class="finger" axis="1 0 0" actuatorfrcrange="${-f1.limit} ${f1.limit}"/>
                     <geom name="pad1" class="finger" size="0.008 0.014 0.035" pos="0.008 0 0.035" mass="0.08"/>

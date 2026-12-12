@@ -4,13 +4,26 @@
 import loadMujoco from '../vendor/mujoco/mujoco.js';
 import {
   ARM_JOINTS, FINGER_JOINTS, FINGER_MAX, BOXES, SPAWN_CELLS, PLACE_SLOTS,
-  PLACE_GRIP_YAW, TABLE_TOP, buildModelXml,
+  PLACE_GRIP_YAW, TABLE_TOP, SOURCE_ROI, CAMERA, TCP_Z, buildModelXml,
 } from './model.js';
+import { DepthCamera } from './perception.js';
 
 const HOME_Q = [0, 0.3, 1.5, 0, 1.3416, 0]; // elbow up, tool pointing down
 const TRANSIT_Z = TABLE_TOP + 0.3; // carrying height of the tool point
 const FINGERTIP_BELOW_TCP = 0.025;
 const PALM_ABOVE_TCP = 0.045;
+
+// Camera geometry with the tool pointing straight down. The camera sits to
+// one side of the tool point and above it, looking inward at an angle.
+const CAM_SIDE = CAMERA.pos[1];
+const CAM_ABOVE_TCP = TCP_Z - CAMERA.pos[2];
+// Hovering this far above a box puts its top in the middle of the picture.
+const LOOK_STANDOFF = CAM_SIDE / Math.tan(CAMERA.tilt) - CAM_ABOVE_TCP;
+// Scanning pose: camera over the near edge of the source table, 0.45 m up,
+// looking outward across it so the whole table top is in view.
+const SURVEY_YAW = -Math.PI / 2;
+const SURVEY_TCP = [SOURCE_ROI[0] - 0.025 + CAM_SIDE, 0, TABLE_TOP + 0.45 - CAM_ABOVE_TCP];
+const MAX_GRIP_WIDTH = 2 * (FINGER_MAX - 0.012);
 
 let mujocoPromise = null;
 export function loadEngine() {
@@ -115,8 +128,10 @@ export class Sim {
     });
     this.boxGeoms = new Map(this.boxes.map((b) => [b.gid, b]));
     this.massScale = 1;
+    this.camera = new DepthCamera(this);
 
     this.rand = mulberry32(seed);
+    this.cameraNoise = mulberry32(seed ^ 0x5eed);
     this.reset();
   }
 
@@ -221,10 +236,12 @@ export class Sim {
     this.target = { pos: pose.pos, yaw: pose.yaw };
     this.homePos = [...pose.pos];
     this.phase = 'Starting';
-    this.activeBox = null;
+    this.lastLook = null; // the most recent camera measurement
+    this.seen = []; // boxes found by the last scan and not yet dealt with
+    this.aim = null; // the camera's current estimate of the box being picked
     this.held = null;
     this.placed = 0;
-    this.slots = PLACE_SLOTS.map(() => []);
+    this.stackTop = PLACE_SLOTS.map(() => TABLE_TOP); // height of each stack so far
     this.routine = this.mainRoutine();
     this.writeControls();
   }
@@ -306,7 +323,7 @@ export class Sim {
     this.fingers.forEach((f) => { ctrl[f.posAct] = this.gripTarget; });
   }
 
-  /** Advance the world by one physics step (2 ms). */
+  /** Advance the world by one physics step (1 ms). */
   step() {
     const prev = [...this.qDes];
     const r = this.routine.next();
@@ -314,7 +331,7 @@ export class Sim {
     if (!this.jointMove) this.ikStep();
     for (let i = 0; i < 6; i++) {
       const v = (this.qDes[i] - prev[i]) / this.dt;
-      this.qdDes[i] += 0.2 * (v - this.qdDes[i]); // light smoothing
+      this.qdDes[i] += 0.1 * (v - this.qdDes[i]); // light smoothing
     }
     this.writeControls();
     this.mujoco.mj_step(this.model, this.data);
@@ -332,14 +349,15 @@ export class Sim {
    *  around the robot's base (interpolating radius, bearing and height) rather
    *  than cutting straight across, which keeps every joint's motion smooth.
    *  The gripper is symmetric, so of yaw and yaw + 180° it takes whichever
-   *  needs less wrist rotation. */
-  *moveTo(pos, yaw, speed = 0.6) {
+   *  needs less wrist rotation, unless `exactYaw` is set (the camera is on
+   *  one side of the gripper, so for looking the difference matters). */
+  *moveTo(pos, yaw, speed = 0.6, exactYaw = false) {
     const from = this.target;
     const r0 = Math.hypot(from.pos[0], from.pos[1]), r1 = Math.hypot(pos[0], pos[1]);
     const th0 = Math.atan2(from.pos[1], from.pos[0]);
     const th1 = th0 + wrapPi(Math.atan2(pos[1], pos[0]) - th0);
     const rel0 = from.yaw - th0; // jaw direction relative to the bearing
-    const rel1 = rel0 + wrapHalfPi(yaw - th1 - rel0);
+    const rel1 = rel0 + (exactYaw ? wrapPi : wrapHalfPi)(yaw - th1 - rel0);
     const z0 = from.pos[2];
     const dist = Math.hypot(r1 - r0, 0.5 * (r0 + r1) * (th1 - th0), pos[2] - z0);
     const T = Math.max(dist / speed, Math.abs(rel1 - rel0) / 1.6, 0.25);
@@ -390,19 +408,74 @@ export class Sim {
     this.target = { pos: pose.pos, yaw: pose.yaw };
   }
 
+  // ---- seeing ------------------------------------------------------------------
+  // From here on the controller never reads a box's true position from the
+  // physics. All it knows about the boxes comes from the gripper camera.
+
+  /** Take a depth image and return the boxes found on the source table. */
+  look() {
+    const found = this.camera.capture(this.cameraNoise).detect({ planeZ: TABLE_TOP, roi: SOURCE_ROI });
+    this.lastLook = { time: this.time, found };
+    return found;
+  }
+
+  /** How to grasp a detected box: jaw direction and half the width to span.
+   *  Jaws go across the narrow side; if the top is nearly square either side
+   *  will do, so take the one needing less wrist rotation. */
+  graspOf(det) {
+    const across = { yaw: det.gripYaw, half: det.width / 2 };
+    const along = { yaw: det.yaw, half: det.length / 2 };
+    if (det.length > MAX_GRIP_WIDTH || det.length - det.width > 0.012) return across;
+    const turn = (g) => Math.abs(wrapHalfPi(g.yaw - this.target.yaw));
+    return turn(along) < turn(across) ? along : across;
+  }
+
+  /** True while the jaws are stopped by something between them. */
+  holding() {
+    return this.fingers.every((f) => this.data.qpos[f.qadr] > 0.008);
+  }
+
+  /** For the display only: which box is physically in the gripper. */
+  boxInGripper() {
+    const tcp = this.tcpPos();
+    let best = null, bestDist = 0.09;
+    for (const b of this.boxes) {
+      const p = this.boxPose(b).pos;
+      const d = Math.hypot(p[0] - tcp[0], p[1] - tcp[1], p[2] - tcp[2]);
+      if (d < bestDist) { best = b; bestDist = d; }
+    }
+    return best;
+  }
+
+  *survey() {
+    this.phase = 'Scanning the table';
+    this.aim = null;
+    this.gripTarget = FINGER_MAX;
+    yield* this.moveTo(SURVEY_TCP, SURVEY_YAW, 0.6, true);
+    yield* this.wait(0.25); // let the picture settle
+    return this.look().filter((d) => {
+      const reach = Math.hypot(d.x, d.y);
+      return reach > 0.28 && reach < 0.74 && d.width <= MAX_GRIP_WIDTH;
+    });
+  }
+
   *mainRoutine() {
     this.phase = 'Boxes settling';
     yield* this.wait(0.8);
-    for (const box of this.boxes) {
-      this.activeBox = box;
-      const slot = this.placed % PLACE_SLOTS.length;
-      let done = false;
-      for (let attempt = 0; attempt < 3 && !done; attempt++) {
-        done = yield* this.pickAndPlace(box, slot);
+    let failures = 0;
+    for (let scan = 0; scan < 12 && failures < 5; scan++) {
+      // Scan, then work through what was found, biggest first so that the
+      // large boxes end up at the bottom of the stacks.
+      this.seen = yield* this.survey();
+      if (!this.seen.length) break;
+      this.seen.sort((a, b) => b.length * b.width - a.length * a.width);
+      while (this.seen.length) {
+        const ok = yield* this.pickAndPlace(this.seen.shift());
+        if (!ok) { failures++; break; } // things may have moved: scan again
       }
-      this.placed++;
     }
-    this.activeBox = null;
+    this.seen = [];
+    this.aim = null;
     this.phase = 'Returning home';
     yield* this.moveHome();
     this.phase = 'Cycle complete';
@@ -411,66 +484,90 @@ export class Sim {
     this.newCycle();
   }
 
-  *pickAndPlace(box, slot) {
-    const label = `box ${box.name.slice(3)}`;
-    let p = this.boxPose(box);
-    const reach = Math.hypot(p.pos[0], p.pos[1]);
-    if (reach > 0.74 || reach < 0.28 || p.bottom < TABLE_TOP - 0.02 || p.gripHalf > FINGER_MAX - 0.012) {
-      return true; // fell somewhere the arm cannot get to: leave it
+  *pickAndPlace(estimate) {
+    // 1. Hover above where the scan saw the box and take a close-up. The scan
+    //    is coarse (the table is far away); the close-up is good to a millimetre
+    //    or two. Repeat if the close-up moved the estimate much.
+    let aim = estimate;
+    let grasp = this.graspOf(aim);
+    this.aim = aim;
+    this.phase = 'Moving to a box';
+    for (let tries = 0; ; tries++) {
+      this.gripTarget = Math.min(FINGER_MAX, grasp.half + 0.02);
+      yield* this.moveTo([aim.x, aim.y, aim.top + LOOK_STANDOFF], grasp.yaw);
+      this.phase = 'Locating the box';
+      yield* this.wait(0.2);
+      let seen = null, seenDist = 0.05;
+      for (const d of this.look()) {
+        const dist = Math.hypot(d.x - aim.x, d.y - aim.y);
+        if (dist < seenDist && d.width <= MAX_GRIP_WIDTH) { seen = d; seenDist = dist; }
+      }
+      if (!seen) {
+        this.aim = null;
+        return false; // not where the scan said: go back and scan again
+      }
+      const turned = Math.abs(wrapHalfPi(this.graspOf(seen).yaw - grasp.yaw));
+      aim = seen;
+      grasp = this.graspOf(aim);
+      this.aim = aim;
+      if ((seenDist < 0.006 && turned < 0.1 && !seen.clipped) || tries >= 2) break;
     }
 
-    // 1. Hover above the box with the jaws lined up across its narrow side.
-    this.phase = `Moving to ${label}`;
-    this.gripTarget = Math.min(FINGER_MAX, p.gripHalf + 0.02);
-    yield* this.moveTo([p.pos[0], p.pos[1], p.top + 0.11], p.gripYaw);
+    // 2. Descend around it. The box stands on the table, so its underside is
+    //    at table height and its middle is halfway up to the measured top.
+    const graspZ = Math.max(
+      (aim.top + TABLE_TOP) / 2,
+      aim.top - (PALM_ABOVE_TCP - 0.007),
+      TABLE_TOP + FINGERTIP_BELOW_TCP + 0.006,
+    );
+    this.gripTarget = Math.min(FINGER_MAX, grasp.half + 0.02);
+    this.phase = 'Descending';
+    yield* this.moveTo([aim.x, aim.y, graspZ], grasp.yaw, 0.2);
 
-    // 2. Re-read the box (it may have been nudged) and descend around it.
-    p = this.boxPose(box);
-    const graspZ = Math.max(p.pos[2], p.top - (PALM_ABOVE_TCP - 0.007), p.bottom + FINGERTIP_BELOW_TCP + 0.006);
-    this.phase = `Descending on ${label}`;
-    yield* this.moveTo([p.pos[0], p.pos[1], graspZ], p.gripYaw, 0.2);
-
-    // 3. Close the jaws and give the grip force time to build.
-    this.phase = `Gripping ${label}`;
+    // 3. Close the jaws. If they shut completely there was nothing there.
+    this.phase = 'Gripping';
     yield* this.grip(0);
+    if (!this.holding()) return yield* this.giveUp('Missed the box');
 
-    // 4. Lift, then check the box actually came with us.
-    this.phase = `Lifting ${label}`;
-    this.held = box;
-    yield* this.moveTo([p.pos[0], p.pos[1], TRANSIT_Z], p.gripYaw, 0.3);
-    let h = this.boxPose(box);
-    if (h.pos[2] < p.pos[2] + 0.1) {
-      this.phase = `Lost ${label}, retrying`;
-      this.held = null;
-      yield* this.grip(FINGER_MAX);
-      return false;
-    }
+    // 4. Lift.
+    this.phase = 'Lifting';
+    this.held = this.boxInGripper();
+    this.aim = null; // the estimate is of where the box was, not where it is going
+    yield* this.moveTo([aim.x, aim.y, TRANSIT_Z], grasp.yaw, 0.3);
+    if (!this.holding()) return yield* this.giveUp('Dropped the box');
 
-    // 5. Carry it over to its slot.
-    const mass = (box.mass * this.massScale).toFixed(2).replace(/\.?0+$/, '');
-    this.phase = `Carrying ${label} (${mass} kg)`;
+    // 5. Carry it over to the next slot.
+    this.phase = 'Carrying the box';
+    const slot = this.placed % PLACE_SLOTS.length;
     const [sx, sy] = PLACE_SLOTS[slot];
-    const placeYaw = PLACE_GRIP_YAW;
-    yield* this.moveTo([sx, sy, TRANSIT_Z], placeYaw);
+    yield* this.moveTo([sx, sy, TRANSIT_Z], PLACE_GRIP_YAW);
+    if (!this.holding()) return yield* this.giveUp('Dropped the box');
 
-    // 6. Lower until its underside is just above whatever it will rest on.
-    h = this.boxPose(box);
-    const tcp = this.tcpPos();
-    const stack = this.slots[slot];
-    const support = stack.length ? this.boxPose(stack[stack.length - 1]).top : TABLE_TOP;
-    const placeZ = support + 0.003 + (tcp[2] - h.bottom);
-    const px = sx - (h.pos[0] - tcp[0]), py = sy - (h.pos[1] - tcp[1]);
-    yield* this.moveTo([px, py, placeZ + 0.06], placeYaw);
-    this.phase = `Placing ${label}`;
-    yield* this.moveTo([px, py, placeZ], placeYaw, 0.12);
+    // 6. Lower until its underside is just above whatever it will rest on:
+    //    the table, or the box already placed there (whose height was measured).
+    const placeZ = this.stackTop[slot] + 0.003 + (graspZ - TABLE_TOP);
+    yield* this.moveTo([sx, sy, placeZ + 0.06], PLACE_GRIP_YAW);
+    this.phase = 'Placing';
+    yield* this.moveTo([sx, sy, placeZ], PLACE_GRIP_YAW, 0.12);
 
     // 7. Let go and back away upward.
-    this.phase = `Releasing ${label}`;
-    yield* this.grip(Math.min(FINGER_MAX, h.gripHalf + 0.025));
+    this.phase = 'Releasing';
+    yield* this.grip(Math.min(FINGER_MAX, grasp.half + 0.025));
     this.held = null;
-    stack.push(box);
+    this.stackTop[slot] += aim.height;
+    this.placed++;
     this.phase = 'Retreating';
-    yield* this.moveTo([px, py, placeZ + 0.12], placeYaw, 0.3);
+    yield* this.moveTo([sx, sy, placeZ + 0.12], PLACE_GRIP_YAW, 0.3);
     return true;
+  }
+
+  *giveUp(why) {
+    this.phase = `${why}, scanning again`;
+    this.held = null;
+    this.aim = null;
+    yield* this.grip(FINGER_MAX);
+    const [x, y, z] = this.target.pos;
+    yield* this.moveTo([x, y, Math.max(z, TRANSIT_Z)], this.target.yaw, 0.3);
+    return false;
   }
 }

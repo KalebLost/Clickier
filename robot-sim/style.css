@@ -79,6 +79,29 @@ button:focus-visible, input:focus-visible + span, input[type="range"]:focus-visi
 .sw.speed { background: var(--speed); }
 .sw.contact { background: var(--contact); }
 
+/* ---- gripper camera picture-in-picture --------------------------------------
+   The body is see-through: in colour mode the picture is drawn into the main
+   3D canvas underneath it, and the overlay canvas only adds the outlines. */
+.cam {
+  position: absolute; top: 14px; right: 14px; width: min(320px, 44%);
+  border: 1px solid #3a424f; border-radius: 8px; overflow: hidden;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+}
+.cam-head, .cam-foot { background: var(--surface); font-size: 12px; }
+.cam-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 6px 5px 10px; font-weight: 600; border-bottom: 1px solid var(--line);
+}
+.cam-head .seg { display: flex; padding: 2px; gap: 2px; border: 1px solid var(--line); border-radius: 6px; background: var(--page); }
+.cam-head .seg span { font: 12px var(--font-ui); padding: 3px 8px; }
+.cam-body { aspect-ratio: 4 / 3; }
+.cam-body canvas { display: block; width: 100%; height: 100%; }
+.cam-foot {
+  padding: 5px 10px; color: var(--dim); border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums; min-height: 28px;
+}
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
 /* ---- labels floating over the 3D view ------------------------------------ */
 .label-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
 .leaders { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -141,6 +164,7 @@ button:focus-visible, input:focus-visible + span, input[type="range"]:focus-visi
   .viewport { flex: none; height: 58vh; min-height: 340px; }
   .panel { flex: none; border-left: 0; border-top: 1px solid var(--line); overflow: visible; }
   .stage-head p { display: none; }
+  .cam { top: auto; bottom: 10px; right: 10px; width: min(300px, 48%); }
 }
 @media (max-width: 420px) {
   .col-head, .joint-row { grid-template-columns: 78px 1fr 1fr; gap: 8px; }
